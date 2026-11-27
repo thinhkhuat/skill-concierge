@@ -1569,14 +1569,35 @@ def consult_candidates(queries: list[str], top_n: int = 20) -> str:
     return json.dumps(out, indent=2)
 
 
+_FRONTMATTER_BLOCK = re.compile(r"---\r?\n.*?\r?\n---[ \t]*\r?\n", re.DOTALL)
+
+
+def _text_with_folder(path: str) -> str:
+    """The SKILL.md text with one line, after its frontmatter, naming the skill's folder:
+    a caller that reads the body instead of invoking the skill has no other way to resolve
+    the files bundled beside it."""
+    text = Path(path).read_text(encoding="utf-8")
+    note = (f"> Skill folder: `{Path(path).parent}`. Relative paths in this skill (`scripts/…`, "
+            "`references/…`), `${CLAUDE_SKILL_DIR}` and `$SKILL_DIR` mean this folder.\n")
+    head = _FRONTMATTER_BLOCK.match(text)
+    cut = head.end() if head else 0
+    return f"{text[:cut]}\n{note}\n{text[cut:]}"
+
+
+def _blocked_error(name: str) -> str:
+    return json.dumps({"error": f"skill '{name}' is on the skill-concierge blocklist "
+                                 "(user-disabled). Re-enable: "
+                                 "python3 scripts/blocklist.py remove " + name})
+
+
 @mcp.tool()
 def get_skill(name: str) -> str:
-    """Return the full SKILL.md text for a named skill (explicit deep pull)."""
+    """Return the full SKILL.md text for a named skill (explicit deep pull). The text
+    names the skill's folder, where its bundled files live. A bare name also finds an
+    external-catalogue skill (`demo` -> `<alias>:demo`) when no skill has that exact name."""
     name = name.lstrip("/")
     if _blocked(name):   # ADR-0046: a disabled skill serves no body — search-filter + this
-        return json.dumps({"error": f"skill '{name}' is on the skill-concierge blocklist "
-                                     "(user-disabled). Re-enable: "
-                                     "python3 scripts/blocklist.py remove " + name})
+        return _blocked_error(name)
     # Fast path: resolve the file path from the index payload — O(1) lookup,
     # no walking/parsing every SKILL.md on disk.
     try:
@@ -1584,13 +1605,25 @@ def get_skill(name: str) -> str:
         if recs:
             path = (recs[0].get("payload") or {}).get("path")
             if path and Path(path).exists():
-                return Path(path).read_text(encoding="utf-8")
+                return _text_with_folder(path)
     except Exception:
         pass
     # Fallback: added since last reindex / index unavailable -> walk disk once.
-    for s in discover_skills():
+    skills = discover_skills()
+    for s in skills:
         if s["name"] == name:
-            return Path(s["path"]).read_text(encoding="utf-8")
+            return _text_with_folder(s["path"])
+    # A skill moved into a catalogue is now `<alias>:<name>`; callers still hold the bare name.
+    moved = [] if ":" in name else [
+        s for s in skills if str(s.get("scope", "")).startswith("catalog:")
+        and name in (s["name"].split(":", 1)[1], Path(s["path"]).parent.name)]
+    if len(moved) > 1:
+        return json.dumps({"error": f"skill '{name}' is in more than one catalogue; ask for one "
+                                     "of: " + ", ".join(sorted(s["name"] for s in moved))})
+    if moved:
+        if _blocked(moved[0]["name"]):
+            return _blocked_error(moved[0]["name"])
+        return _text_with_folder(moved[0]["path"])
     return json.dumps({"error": f"skill '{name}' not found"})
 
 

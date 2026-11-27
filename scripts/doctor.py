@@ -1050,6 +1050,24 @@ def check_prompt_intent():
                 "detail": f"{total} labelled prompts in '{coll}'", "fix": None}
 
 
+def check_session_trigger():
+    """ADR-0101: when the short trigger is missing, empty or has lost its `{full_order}` pointer,
+    doctrine.py over-injects or points nowhere, and nothing else shows it."""
+    row = {"id": "session_trigger", "label": "SessionStart trigger", "status": OK, "fix": None}
+    if os.environ.get("SKILL_DOCTRINE_SHORT", "1") == "0":
+        return {**row, "detail": "off (SKILL_DOCTRINE_SHORT=0): SessionStart injects the full order"}
+    path = ROOT / "hooks" / "doctrine" / "skill-first-trigger.md"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        text = ""
+    if "{full_order}" not in text:
+        return {**row, "status": WARN,
+                "detail": f"{path} is missing or has no {{full_order}} pointer — SessionStart cannot "
+                          "inject the short trigger as designed; reinstall the plugin"}
+    return {**row, "detail": f"{len(text)} chars on disk, points at the full order"}
+
+
 def check_overrides():
     if not SETTINGS.exists():
         return {"id": "overrides", "label": "Settings overrides", "status": WARN,
@@ -1065,8 +1083,11 @@ def check_overrides():
     if not ov:
         return {"id": "overrides", "label": "Settings overrides", "status": WARN,
                     "detail": "no skillOverrides — budget not applied", "fix": "overrides"}
-    on = sum(1 for v in ov.values() if v == "on")
-    base = f"{on} on / {len(ov) - on} name-only"
+    values = list(ov.values())
+    on, named = values.count("on"), values.count("name-only")
+    base = f"{on} on / {named} name-only"
+    if len(values) > on + named:
+        base += f" / {len(values) - on - named} owner-set"
     # Drift check: is the override map still in sync with the installed catalogue? The
     # detector lives in apply-overrides.py (--check) so the discovery logic stays in ONE
     # place. It exits 1 on drift AND on applier errors, so key off the "drift:" marker in
@@ -2639,7 +2660,8 @@ def check_findability():
 CHECKS = [check_python, check_venv, check_engine_freshness, check_running_engine,
           check_mcp_wiring, check_owner, check_owner_ports, check_owner_log, check_embed_parity,
           check_engine_health, check_multivector, check_prompt_intent,
-          check_corpus_health, check_flywheel, check_trigger_hygiene, check_overrides,
+          check_corpus_health, check_flywheel, check_trigger_hygiene, check_session_trigger,
+          check_overrides,
           check_blocklist, check_keepoff, check_findability,
           check_catalogs, check_omp, check_codex, check_commandcode, check_zcode,
           check_claude_code, check_dsh, check_cline, check_opencode, check_hermes,

@@ -118,6 +118,7 @@ Machine-local settings: `ENFORCER_MULTI_INTENT=0` is set in `~/.claude/settings.
 | `SKILL_OWNER_AUTOSTART` | ON | Hook-side autostart of the local index owner. `=0` stops only the autostart; there is no earlier behavior to restore. Also `bin/skill-search-mcp`. | [0070](docs/adr/0070-local-index-owner-replaces-qdrant-and-docker-embed-shim.md) |
 | `SKILL_SUBAGENT_STOP` | ON | `hooks/scripts/doctrine.py`: no SessionStart doctrine injection inside a subagent session (needs a positive `agent_id`; `=0` injects unconditionally). | [0020](docs/adr/0020-subagent-session-scoping.md) |
 | `SKILL_JEVD_ENV_CHECK` | ON | `hooks/scripts/doctrine.py`: a SessionStart warning when jevd runs but this session's `JEVD_URL` would bypass it. | — |
+| `SKILL_DOCTRINE_SHORT` | ON | `hooks/scripts/doctrine.py`: SessionStart injects the short trigger that points at the full order; `=0` injects the full order. | [0101](docs/adr/0101-short-session-start-trigger.md) |
 
 The keep-off map (`~/.claude/skill-concierge/keep-off.json`) is consent-only and belongs to no flag: only `scripts/build_keep_off.py --apply` saves it, after Thinh says yes, and it hides nothing unless it carries `"approved_by_user": true` ([ADR-0077](docs/adr/0077-keep-off-map-is-consent-only.md)).
 

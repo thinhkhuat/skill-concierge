@@ -13,9 +13,13 @@ nothing may be swallowing an exception.
 ## The SessionStart doctrine — prevention by presence
 
 [`hooks/scripts/doctrine.py`](../../hooks/scripts/doctrine.py) fires once at SessionStart. It
-reads [`hooks/doctrine/skill-first.md`](../../hooks/doctrine/skill-first.md) **at runtime** (single
-source of truth, no hardcoded copy), extracts the body between `<!-- DOCTRINE-START -->` /
-`<!-- DOCTRINE-END -->` markers, and emits it as `additionalContext`. A malformed edit degrades to
+reads [`hooks/doctrine/skill-first-trigger.md`](../../hooks/doctrine/skill-first-trigger.md) **at
+runtime** (no hardcoded copy), extracts the body between `<!-- DOCTRINE-START -->` /
+`<!-- DOCTRINE-END -->` markers, fills in the path of the full order
+([`hooks/doctrine/skill-first.md`](../../hooks/doctrine/skill-first.md)) and emits it as
+`additionalContext` ([ADR-0101](../../docs/adr/0101-short-session-start-trigger.md)).
+`SKILL_DOCTRINE_SHORT=0`, or a missing or empty trigger, injects the full order instead (doctor's
+"SessionStart trigger" row warns about a broken trigger). A malformed edit degrades to
 over-injecting the whole file, never to silence.
 
 The same hook warns when jevd answers on loopback but the session's `JEVD_URL` is unset or not a loopback `http`
@@ -31,7 +35,7 @@ top-level `--agent`/persona session (`agent_type` only, no `agent_id`) still fai
 injection — suppression needs positive proof, never absence of signal.
 Per-harness subagent doctrine scope — whether a delegated subagent receives the doctrine + per-turn mandate across each of the four harnesses (Claude Code, Codex, Command Code, OMP) — is documented factually in [§12 of the mental model](../../docs/skill-first-enforcement-mental-model.md#12-per-harness-subagent-doctrine-scope-factual-2026-08-26) with file:line citations and UNVERIFIED markers. Summary: Claude Code subagents never fire `UserPromptSubmit` so get no enforcement; OMP's `before_agent_start` fires per-agent so subagents DO get enforcement; Command Code and Codex are UNVERIFIED from the adapter surface.
 
-The standing order it injects is the **SKILL-FIRST doctrine**; its text is
+The standing order the trigger points at is the **SKILL-FIRST doctrine**; its text is
 [`hooks/doctrine/skill-first.md`](../../hooks/doctrine/skill-first.md) and nothing here restates it.
 In brief: every task-bearing reply opens with a line-1 ruling (`USING:`, `SEARCH:` or
 `NO SKILL: <why>`); a skip has exactly three lawful sources (a shown search with nothing adaptable,

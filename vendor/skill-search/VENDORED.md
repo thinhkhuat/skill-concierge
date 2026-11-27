@@ -705,3 +705,11 @@ plugin-level customization layer and these engine patches.
   `scripts/engine_env.py`'s `ENGINE_ENV_KEYS` and are pinned in `.mcp.json`. Covered by
   `tests/test_hermes_adapter.py` (the adapter) and `tests/test_foreign_scope_completeness.py` (the
   scopes). Not upstream: re-apply on re-vendor.
+
+- **`server.py` `get_skill` names the skill's folder and finds a moved skill (2026-11-27):** the
+  returned text carries one `Skill folder:` line after the frontmatter, because `get_skill` is the only
+  way to load an external-catalogue skill and its bundled `scripts/` and `references/` were unreachable
+  without the path (13 skills moved into a catalogue lost them). A bare name that no skill has exactly now
+  resolves to the one catalogue skill `<alias>:<name>` (frontmatter or folder name); two catalogues
+  sharing it return an error naming both, and a blocklist entry on the qualified name still blocks.
+  Covered by `tests/test_get_skill_folder.py`. Not upstream: re-apply on re-vendor.

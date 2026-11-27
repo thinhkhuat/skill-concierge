@@ -45,8 +45,10 @@ that "does nothing" may be silently swallowing an exception — never assume sil
 Wiring lives in [`hooks/hooks.json`](../../hooks/hooks.json). One user message traverses:
 
 1. **SessionStart (once per session)** —
-   [`hooks/scripts/doctrine.py`](../../hooks/scripts/doctrine.py) injects the full **SKILL-FIRST
-   standing order** (read at runtime from [`hooks/doctrine/skill-first.md`](../../hooks/doctrine/skill-first.md)),
+   [`hooks/scripts/doctrine.py`](../../hooks/scripts/doctrine.py) injects a short **SKILL-FIRST
+   trigger** (read at runtime from [`hooks/doctrine/skill-first-trigger.md`](../../hooks/doctrine/skill-first-trigger.md))
+   that points at the full order, [`hooks/doctrine/skill-first.md`](../../hooks/doctrine/skill-first.md)
+   ([ADR-0101](../../docs/adr/0101-short-session-start-trigger.md)),
    and three SessionStart self-heals fire, all detached + throttled:
    [`auto_reindex.py`](../../hooks/scripts/auto_reindex.py) runs an incremental reindex so a stale
    index re-freshens, [`auto_overrides.py`](../../hooks/scripts/auto_overrides.py) reconciles the

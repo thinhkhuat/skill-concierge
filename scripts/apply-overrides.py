@@ -66,6 +66,21 @@ def _compute_overrides(keep_on, names):
     return {n: ("on" if n in keep_on else "name-only") for n in sorted(set(names))}
 
 
+def _owner_set(current):
+    """Entries holding a value this script never writes ("off", "user-invocable-only"):
+    the owner set them, so a reconcile carries them over, including for names discovery
+    does not manage (claude-synced `anthropic-skills:*`)."""
+    return {k: v for k, v in current.items() if v not in ("on", "name-only")}
+
+
+def _tally(overrides):
+    """'N on / N name-only', plus the owner-set count when there is one."""
+    values = list(overrides.values())
+    on, named = values.count("on"), values.count("name-only")
+    kept = len(values) - on - named
+    return f"{on} on / {named} name-only" + (f" / {kept} owner-set" if kept else "")
+
+
 def _blocked_names():
     """ADR-0046 disable tier, read live. Empty when absent/off — the no-op default."""
     if os.environ.get("SKILL_BLOCKLIST", "1") == "0":
@@ -105,9 +120,8 @@ def _diff(new, cur):
 
 
 def _report_drift(overrides, added, removed, flipped):
-    on = sum(1 for v in overrides.values() if v == "on")
     if not (added or removed or flipped):
-        print(f"in sync: {on} on / {len(overrides) - on} name-only, no drift")
+        print(f"in sync: {_tally(overrides)}, no drift")
         return
     show = lambda ns: f"{len(ns)} ({', '.join(ns[:8])}{' …' if len(ns) > 8 else ''})"
     print("DRIFTED — skillOverrides out of date:")
@@ -121,7 +135,7 @@ def _report_drift(overrides, added, removed, flipped):
 
 
 def _write_settings(settings, overrides):
-    """Backup (if a settings file already exists) + atomic write. Returns the on-count."""
+    """Backup (if a settings file already exists) + atomic write."""
     if SETTINGS.exists():
         stamp = f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"   # collision-safe
         bak = SETTINGS.parent / (SETTINGS.name + f".bak-skillconcierge-{stamp}")
@@ -135,7 +149,6 @@ def _write_settings(settings, overrides):
     tmp.write_text(json.dumps(settings, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     os.replace(tmp, SETTINGS)
     _prune_backups()
-    return sum(1 for v in overrides.values() if v == "on")
 
 
 def _prune_backups():
@@ -225,6 +238,21 @@ def _selftest():
         assert json.loads(settings.read_text())["skillOverrides"]["alpha"] == "on", \
             "SKILL_BLOCKLIST=0 must restore the keep-on verdict byte-identically"
 
+        # a value this script never writes ("off", "user-invocable-only") is the owner's:
+        # it survives a reconcile, for a skill discovery sees and for one it does not
+        owned = {"anthropic-skills:docx": "off", "alpha": "user-invocable-only"}
+        data = json.loads(settings.read_text())
+        data["skillOverrides"].update(owned)
+        settings.write_text(json.dumps(data), encoding="utf-8")
+        assert run("--check").returncode == 0, "an owner-set value must not read as drift"
+        assert run().returncode == 0
+        got = json.loads(settings.read_text())["skillOverrides"]
+        assert {k: got.get(k) for k in owned} == owned, f"owner-set values erased: {got}"
+        data = json.loads(settings.read_text())
+        data["skillOverrides"]["alpha"] = "on"            # hand it back for the cases below
+        del data["skillOverrides"]["anthropic-skills:docx"]
+        settings.write_text(json.dumps(data), encoding="utf-8")
+
         # backups are capped: seed older ones (legacy epoch + dated), write once -> exactly
         # BACKUP_KEEP remain, and they are the newest (legacy gone, fresh backup kept)
         pat = settings.name + ".bak-skillconcierge-*"
@@ -299,7 +327,9 @@ def main():
     settings = {}
     if SETTINGS.exists():
         settings = json.loads(SETTINGS.read_text(encoding="utf-8"))
-    added, removed, flipped = _diff(overrides, settings.get("skillOverrides", {}))
+    current = settings.get("skillOverrides", {})
+    overrides.update(_owner_set(current))
+    added, removed, flipped = _diff(overrides, current)
     drifted = bool(added or removed or flipped)
 
     # --check: read-only drift detector (doctor uses this). Exit code carries the verdict.
@@ -309,14 +339,12 @@ def main():
 
     # --if-changed: the autonomous hook path — skip the write (and its backup) on a no-op.
     if args.if_changed and not drifted:
-        on = sum(1 for v in overrides.values() if v == "on")
-        print(f"skillOverrides in sync — {on} on / {len(overrides) - on} name-only; "
-              f"no drift, not rewriting")
+        print(f"skillOverrides in sync — {_tally(overrides)}; no drift, not rewriting")
         return 0
 
-    on = _write_settings(settings, overrides)
+    _write_settings(settings, overrides)
     print(f"wrote  : {SETTINGS}")
-    print(f"applied: {on} on / {len(overrides) - on} name-only   (skills discovered: {len(names)})")
+    print(f"applied: {_tally(overrides)}   (skills discovered: {len(names)})")
     if drifted:
         _report_drift(overrides, added, removed, flipped)
     if missing:

@@ -132,14 +132,17 @@ def _rows(logdir: Path) -> list[dict]:
 # all six run unthrottled against live state (a reindex, settings sync, LLM trigger generation,
 # promotion, the colon-name bridge shelf, the Command Code agent mirror), so each run's log folder
 # starts with fresh stamps: they are not what this tests.
-SELF_HEAL_STAMPS = (".auto-reindex-stamp", ".auto-overrides-stamp", ".auto-flywheel-stamp",
+SELF_HEAL_STAMPS = (".auto-reindex-stamp", ".auto-overrides-stamp-v2", ".auto-flywheel-stamp",
                     ".auto-promote-stamp", ".auto-bridge-stamp", ".auto-agent-bridge-stamp")
+# Names older copies still throttle on: a harness loading a copy up to 0.77.0 stays idle only with
+# its overrides stamp too (hooks/scripts/auto_overrides.py says why).
+LEGACY_STAMPS = (".auto-overrides-stamp",)
 
 
 def _workdir(harness: str) -> Path:
     work = Path(tempfile.mkdtemp(prefix=f"sc-smoke-{harness}-")).resolve()
     (work / "logs").mkdir()
-    for stamp in SELF_HEAL_STAMPS:
+    for stamp in SELF_HEAL_STAMPS + LEGACY_STAMPS:
         (work / "logs" / stamp).write_text(str(int(time.time())))
     return work
 

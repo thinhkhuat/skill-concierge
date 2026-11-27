@@ -7,8 +7,14 @@ as authorized, so the body must never carry one. The body must also point only a
 exist (no phantom skill names) and cache nothing the environment can answer (no catalogue count).
 """
 import ast
+import json
+import os
 import re
+import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCTRINE = ROOT / "hooks" / "doctrine" / "skill-first.md"
@@ -104,3 +110,64 @@ def test_one_skip_token_everywhere_agents_are_told_it():
                if isinstance(n, ast.Constant) and isinstance(n.value, str)]
     assert not [s for s in strings if "SKIPPING" in s]
     assert any("NO SKILL: <why>" in s for s in strings)
+
+
+TRIGGER = DOCTRINE.with_name("skill-first-trigger.md")
+
+
+def _inject(**env) -> str:
+    base = {k: v for k, v in os.environ.items() if k not in ("SKILL_DOCTRINE_SHORT", "JEVD_URL")}
+    base.update({"SKILL_CONCIERGE_HARNESS": "claude", "SKILL_JEVD_ENV_CHECK": "0"}, **env)
+    r = subprocess.run([sys.executable, str(ROOT / "hooks" / "scripts" / "doctrine.py")],
+                       input="{}", env=base, capture_output=True, text=True, check=True)
+    return json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"]
+
+
+def test_session_start_injects_the_short_trigger_pointing_at_the_full_order():
+    text = _inject()
+    assert len(text) <= 1800 and len(text.splitlines()) <= 12, (len(text), text)
+    assert str(DOCTRINE) in text and "{full_order}" not in text
+    for needed in ("USING:", "SEARCH:", "NO SKILL:", "SKILL-CHECK:", "whole-shelf", "get_skill",
+                   "mcp__plugin_skill-concierge_skill-search__search_skills", "did not run is a false report",
+                   "state the query, the top hit"):
+        assert needed in text, needed
+    for s in _signatures():
+        assert s not in TRIGGER.read_text(encoding="utf-8"), f"locked signature in trigger: {s!r}"
+
+
+def test_short_trigger_flag_off_injects_the_full_order():
+    assert _inject(SKILL_DOCTRINE_SHORT="0") == _body().strip()
+
+
+# The harnesses `doctrine._harness_adapt` renders; claude and zcode keep the claude tool id.
+HARNESSES = ("claude", "zcode", "codex", "commandcode", "omp", "opencode", "hermes", "dsh", "cline")
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_short_trigger_renders_for_every_harness(harness):
+    text = _inject(SKILL_CONCIERGE_HARNESS=harness)
+    assert len(text) <= 1800 and len(text.splitlines()) <= 12, (len(text), text)
+    assert str(DOCTRINE) in text and "{full_order}" not in text
+    for needed in ("USING:", "SEARCH:", "NO SKILL:", "SKILL-CHECK:", "search_skills", "get_skill"):
+        assert needed in text, needed
+    claude_form = "mcp__plugin_skill-concierge_skill-search__search_skills" in text
+    assert claude_form == (harness in ("claude", "zcode")), text
+    searches = [l.strip().split(":", 1)[1].strip() for l in text.splitlines()
+                if l.strip().startswith(("- tool:", "- or:"))]
+    assert searches and len(searches) == len(set(searches)), searches
+
+
+@pytest.mark.parametrize("content", (None, "", "a trigger that lost its pointer"))
+def test_doctor_warns_when_the_short_trigger_cannot_be_injected(content, tmp_path, monkeypatch):
+    """A missing trigger file makes doctrine.py inject the full order with no sign (ADR-0101)."""
+    monkeypatch.delenv("SKILL_DOCTRINE_SHORT", raising=False)
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import doctor
+    assert doctor.check_session_trigger()["status"] == doctor.OK  # the shipped file
+    assert doctor.check_session_trigger in doctor.CHECKS
+    broken = tmp_path / "hooks" / "doctrine"
+    broken.mkdir(parents=True)
+    if content is not None:
+        (broken / TRIGGER.name).write_text(content, encoding="utf-8")
+    monkeypatch.setattr(doctor, "ROOT", tmp_path)
+    assert doctor.check_session_trigger()["status"] == doctor.WARN

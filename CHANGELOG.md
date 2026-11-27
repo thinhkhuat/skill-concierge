@@ -5,7 +5,38 @@ All notable changes to **skill-concierge**. Format loosely follows
 
 ## [Unreleased]
 
+### Added
+
+- Doctor's "SessionStart trigger" row warns when the short trigger file is missing, empty or has lost
+  its pointer to the full order, which `doctrine.py` would otherwise cover up by injecting the full
+  order.
+
+### Changed
+
+- **SessionStart injects a short trigger, not the whole standing order** (ADR-0101): about 1,250
+  characters instead of 4,839. The full order is unchanged in `hooks/doctrine/skill-first.md`, and the
+  trigger names its path and when to read it. `SKILL_DOCTRINE_SHORT=0` restores the old injection.
+  The enforcer, blocklist guard and exclusion echo are unchanged. New telemetry epoch.
+
 ### Fixed
+
+- **A reconcile keeps the values it never writes.** `apply-overrides.py` used to drop any
+  `skillOverrides` entry whose name discovery does not manage, so it would have deleted the 52
+  `anthropic-skills:*` entries switched `off` and turned those skills back on. Any value other than
+  `on` or `name-only` (`off`, `user-invocable-only`) now survives, and `apply-overrides` and doctor
+  count them as `/ N owner-set`. Such an entry is never pruned, also after its skill is uninstalled;
+  remove it by hand.
+- **Old copies of the overrides self-heal can be held back for good.** The hook now throttles on
+  `.auto-overrides-stamp-v2`. A session that was already running keeps its old plugin path until it
+  restarts, and the applier up to 0.77.0 deletes the entries it does not manage. On a machine that
+  has such copies, give `~/.claude/skill-concierge/logs/.auto-overrides-stamp` a far-future mtime and
+  leave it there: old hooks then never reconcile, and this release is not affected. Delete it only
+  once no copy older than 0.78.0 is on disk or in a running session. `scripts/smoke.py` seeds both
+  names, so a smoke run cannot let an old copy through. See [caveats §37](docs/caveats.md).
+- **`get_skill` names the skill's folder and finds a catalogue skill by its bare name.** The reply now
+  starts with `> Skill folder:`, so a skill loaded this way can find its bundled scripts. `demo`
+  resolves to `<alias>:demo` when no skill has that exact name; two catalogues sharing it return an
+  error naming both, and a blocklist entry on the qualified name still blocks.
 
 - **Command Code is held to the full smoke gate again.** Its advisory entry existed for a provider
   refusal, not a code one: the configured model was refused before any turn started (`403

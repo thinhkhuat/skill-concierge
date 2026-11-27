@@ -2,12 +2,12 @@
 """
 skill-concierge — SKILL-FIRST doctrine injector (SessionStart hook).
 
-The caveman-proven half of the split the enforcer was missing. caveman governs by
-injecting its FULL ruleset at SessionStart (not a 2-sentence summary — the summary
-drifts away mid-conversation, especially after compaction) and re-asserting a cheap
-trigger per turn (the enforcer's job). This hook is the SessionStart half: it reads
-the rich standing order from hooks/doctrine/skill-first.md AT RUNTIME and emits it as
-session context, so editing the doctrine propagates with no code change.
+The SessionStart half of the split: the standing order enters context once here, and the
+enforcer re-asserts a cheap pointer per turn. This hook reads AT RUNTIME the short trigger
+(hooks/doctrine/skill-first-trigger.md), which names the full order
+(hooks/doctrine/skill-first.md) and when to read it, and emits it as session context, so
+editing either file propagates with no code change (ADR-0101). SKILL_DOCTRINE_SHORT=0, or a
+missing trigger, injects the full order instead.
 
 Session-scoping (H3, ADR-0020): the ONE detection here is subagent-scoping — if the
 SessionStart payload carries the common `agent_id` field (present only when the hook
@@ -23,7 +23,7 @@ Design contract (mirrors the sibling enforcer/ledger hooks):
     proof). A genuine doctrine-file read error still exits 0 (nothing to inject anyway).
   • ADDITIVE-ONLY — only ever emits hookSpecificOutput.additionalContext, plus a top-level
     systemMessage when the jevd check warns.
-  • STDLIB-ONLY — no heavy imports; I/O is stdin, the one doctrine read, and only when JEVD_URL
+  • STDLIB-ONLY — no heavy imports; I/O is stdin, the doctrine file reads, and only when JEVD_URL
     is unusable, one read of jevd's config plus one loopback GET (0.3 s cap) for the jevd check.
 
 Per ~/.claude docs (working-with-claude-code/hooks.md): SessionStart stdout is added
@@ -51,6 +51,12 @@ except Exception:  # noqa: BLE001
 # hooks/doctrine/skill-first.md. Resolved from __file__ so it is install-location
 # independent (the plugin cache path differs from the dev repo path).
 DOCTRINE_PATH = Path(__file__).resolve().parent.parent / "doctrine" / "skill-first.md"
+
+# What a session gets by default (ADR-0101): a short trigger that points at DOCTRINE_PATH.
+TRIGGER_PATH = DOCTRINE_PATH.with_name("skill-first-trigger.md")
+_FULL_ORDER_SLOT = "{full_order}"
+# `=0` → inject the full order itself, byte-identical to the behaviour before ADR-0101.
+DOCTRINE_SHORT = os.environ.get("SKILL_DOCTRINE_SHORT", "1") != "0"
 
 # Only the body between these markers is injected — the file's own header/usage note
 # is for human maintainers, not the model's context.
@@ -276,6 +282,20 @@ def _harness_adapt(doctrine: str) -> str:
     return doctrine
 
 
+def _session_text() -> str:
+    """The SessionStart text. A missing or empty trigger file falls back to the full order, so a
+    broken install over-injects rather than going silent. The path is filled in after the harness
+    rewrite so the rewrite can never touch it."""
+    if DOCTRINE_SHORT:
+        try:
+            trigger = _body(TRIGGER_PATH.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError):
+            trigger = ""
+        if trigger and DOCTRINE_PATH.is_file():
+            return _harness_adapt(trigger).replace(_FULL_ORDER_SLOT, str(DOCTRINE_PATH))
+    return _harness_adapt(_body(DOCTRINE_PATH.read_text(encoding="utf-8")))
+
+
 def main() -> int:
     # Read the SessionStart payload FIRST — but NEVER let a stdin/parse failure suppress the
     # doctrine. is_subagent stays False on any error (fail TOWARD injection); suppression fires
@@ -289,11 +309,9 @@ def main() -> int:
         return 0  # subagent session — scoped worker can't act on the doctrine; skip injection
 
     try:
-        text = DOCTRINE_PATH.read_text(encoding="utf-8")
-        doctrine = _body(text)
+        doctrine = _session_text()
         if not doctrine:
             return 0
-        doctrine = _harness_adapt(doctrine)
         # The context copy reaches the agent in every harness (the adapters forward additionalContext
         # only); systemMessage also shows it to the user in Claude Code.
         warning = _jevd_warning()

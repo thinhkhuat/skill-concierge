@@ -892,3 +892,18 @@ harness's silent turn as a code defect, check its OWN activation lock — OMP's
 `omp-plugins.lock.json`, Codex's `[hooks.state]` trusted hashes in `config.toml` (a version bump
 makes them stale, and only a human approval or `--dangerously-bypass-hook-trust` gets past it),
 and Hermes's `plugins.enabled`. All three are per-harness files that a fresh install rewrites.
+
+## §37 — A running session keeps the old plugin, so a fixed self-heal needs a new stamp name (2026-11-27)
+
+**What happens.** Updating the plugin does not move sessions that are already running: they load the new copy only
+after a restart or `/reload-plugins`. Their SessionStart hooks, which also fire on compaction, resume and clear, keep
+running the old scripts. Up to 0.77.0, `apply-overrides.py` deleted every `skillOverrides` entry it did not manage, so
+one old session could switch the owner's disabled `anthropic-skills:*` skills back on long after the fix shipped.
+
+**Fix, at the cause.** `hooks/scripts/auto_overrides.py` throttles on `.auto-overrides-stamp-v2`. The old name stays
+available as a switch that reaches only old copies: set `~/.claude/skill-concierge/logs/.auto-overrides-stamp` to a
+far-future mtime and their throttle never expires.
+
+**Do:** keep that file in place. Delete it only once no copy older than 0.78.0 is on disk (every harness plugin cache
+included) or in a running session. When a self-heal that writes shared state turns out to be destructive, rename its
+stamp in the fixing release rather than relying on every session being restarted.

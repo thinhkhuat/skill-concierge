@@ -39,7 +39,13 @@ except Exception:  # fail-silent: a hook must never break session start
 VENV = Path(os.environ.get("SKILL_CONCIERGE_VENV", Path.home() / ".claude/skill-concierge/venv"))
 PY_BIN = VENV / "bin" / "python"
 LOGDIR = Path(os.environ.get("SKILL_CONCIERGE_LOG", Path.home() / ".claude/skill-concierge/logs"))
-STAMP = LOGDIR / ".auto-overrides-stamp"
+# NOT ".auto-overrides-stamp", the name releases up to 0.77.0 used. Their applier deletes
+# skillOverrides entries it does not manage (an owner's `off` included), and a session that was
+# already running keeps its old plugin path until it restarts. On a machine that has such copies,
+# set the old file's mtime far in the future and leave it: `recent()` then holds every old hook
+# back for good. It is safe to delete once no copy older than 0.78.0 is on disk or in a running
+# session. Never reuse the old name here.
+STAMP = LOGDIR / ".auto-overrides-stamp-v2"
 LOGFILE = LOGDIR / "auto-overrides.log"
 THROTTLE_S = int(os.environ.get("AUTO_OVERRIDES_THROTTLE_S", "1800"))
 # hooks/scripts/auto_overrides.py -> plugin root is two parents up; CLAUDE_PLUGIN_ROOT wins.

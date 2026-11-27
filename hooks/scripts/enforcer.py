@@ -1360,8 +1360,9 @@ def _merge_route_hits(hits: list, cands: list) -> list:
             + [c for c in cands if c[0] not in names])
 
 
-# Per-turn GATE TRIGGER — the cheap re-assert. The full SKILL-FIRST standing order
-# is injected once at SessionStart (doctrine.py); this keeps it live in attention
+# Per-turn GATE TRIGGER — the cheap re-assert. SessionStart (doctrine.py) injects the
+# SKILL-FIRST order's short trigger, which names the full order's file (ADR-0101;
+# SKILL_DOCTRINE_SHORT=0 injects the full order); this keeps it live in attention
 # every turn without re-paying the rich version. Pre-commitment, not persuasion: it
 # forces a line-1 token and turns "the few don't fit" into an order to SEARCH, never
 # a skip. In-generation only — no post-turn detection.
@@ -1369,7 +1370,7 @@ MANDATE = (
     "SKILL-FIRST · reply line 1 = USING: <skill> | SEARCH: <query> | NO SKILL: <why>.\n"
     "No preview this turn. A task turn → run search_skills THIS reply with 2–3 intent+domain "
     "phrasings, then USING the fit, or NO SKILL: <why> only when that search finds nothing "
-    "adaptable (query shown). [full order: session start]"
+    "adaptable (query shown). [order: session start]"
 )
 
 
@@ -3111,7 +3112,7 @@ def _ranked_mandate(cands: list, annex: list | None = None, foreign: list | None
     return (
         "SKILL-FIRST · reply line 1 = USING: <skill> | SEARCH: <query> | NO SKILL: <why>.\n"
         + head + "\n".join(lines) + note + pulled_block + route_line + annex_block + foreign_block + "\n"
-        + legend + tail + "A loosely-adaptable fit is a USING. [full order: session start]"
+        + legend + tail + "A loosely-adaptable fit is a USING. [order: session start]"
     )
 
 
