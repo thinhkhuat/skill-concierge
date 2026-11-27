@@ -1,5 +1,5 @@
 name: skill-concierge
-version: 0.77.0
+version: 0.78.0
 description: "skill-concierge for Hermes Agent (ADR-0100): injects the SKILL-FIRST standing
   order at session start, runs the per-turn semantic enforcer (embed → retrieve → ranked
   mandate, with the Jev whole-shelf router), records every turn and skill load in the shared

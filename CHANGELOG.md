@@ -5,6 +5,8 @@ All notable changes to **skill-concierge**. Format loosely follows
 
 ## [Unreleased]
 
+## [0.78.0] - 2026-11-27
+
 ### Added
 
 - Doctor's "SessionStart trigger" row warns when the short trigger file is missing, empty or has lost
