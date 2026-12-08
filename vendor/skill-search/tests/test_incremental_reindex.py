@@ -5,11 +5,14 @@ owner, changes the discovered skill set the way a real event would, reindexes wi
 `force`, and reads the stored points back. The embedder is a deterministic fake: these
 tests are about which points exist and what their payloads say, not about vectors.
 """
+import json
 import os
+import shutil
 
 import pytest
 
 from skill_search import server
+from skill_search import skills_discovery as sd
 
 DESC = "Deploys the web app to production. Use when shipping a release"
 
@@ -93,3 +96,93 @@ def test_an_unchanged_index_embeds_nothing(index):
 
     assert again["embedded"] == 0 and again["deleted"] == 0
     assert again["skipped"] == again["points"] > 0
+
+
+# --- points whose owning scope can never be reindexed again ----------------
+
+def test_points_of_a_removed_catalog_alias_are_pruned(index, tmp_path, monkeypatch):
+    """`catalogs.py remove <alias>` tells the operator the alias's points prune at the next
+    reindex (ADR-0031). Removing the alias also removes its scope from the visible set, and
+    the prune rule only ever deleted points in a VISIBLE scope, so they stayed forever."""
+    root = tmp_path / "catalog"
+    root.mkdir()
+    config = tmp_path / "catalog-roots.json"
+    config.write_text(json.dumps({"gone": {"path": str(root)}}))
+    monkeypatch.setattr(sd, "CATALOG_ROOTS_PATH", config)
+    index.extend([_skill("gone:demo", scope="catalog:gone"), _skill("stays")])
+    server.build_index(force=True)
+    assert _names() == {"gone:demo", "stays"}
+
+    config.write_text("{}")          # the operator removed the alias
+    del index[0]                     # ...so discovery no longer reports its skills
+    stats = server.build_index()
+
+    assert _names() == {"stays"}
+    assert stats["deleted"] > 0
+
+
+@pytest.mark.parametrize("config_text", [
+    None,                 # the alias is still configured; only its folder is missing
+    "{ this is not json",  # the config cannot be read at all
+])
+def test_a_catalog_that_is_only_unreadable_keeps_its_points(index, tmp_path, monkeypatch, config_text):
+    """An alias the config still names (folder moved, drive unmounted) or a config that
+    cannot be parsed says nothing about the operator's intent. Deleting tens of thousands
+    of points on that would be a re-embed bill for a typo, so those points stay."""
+    root = tmp_path / "catalog"
+    root.mkdir()
+    config = tmp_path / "catalog-roots.json"
+    config.write_text(json.dumps({"away": {"path": str(root)}}))
+    monkeypatch.setattr(sd, "CATALOG_ROOTS_PATH", config)
+    index.extend([_skill("away:demo", scope="catalog:away"), _skill("stays")])
+    server.build_index(force=True)
+
+    shutil.rmtree(root)
+    if config_text is not None:
+        config.write_text(config_text)
+    del index[0]
+    server.build_index()
+
+    assert _names() == {"away:demo", "stays"}
+
+
+def test_points_of_a_deleted_project_are_pruned_and_of_a_live_one_are_not(index, tmp_path):
+    """A project skill belongs to the session working in that project, so another session
+    must leave it alone. Once the project folder itself is gone (a removed worktree), no
+    session can ever own that scope again and its points are unreachable garbage."""
+    project_skills = tmp_path / "worktree" / ".claude" / "skills"
+    project_skills.mkdir(parents=True)
+    index.extend([_skill("proj-skill", scope=f"project:{project_skills}"), _skill("stays")])
+    server.build_index(force=True)
+
+    del index[0]                     # this session works elsewhere: the skill is not ours
+    server.build_index()
+    assert _names() == {"proj-skill", "stays"}        # a live foreign project: untouched
+
+    shutil.rmtree(tmp_path / "worktree")
+    server.build_index()
+    assert _names() == {"stays"}
+
+
+def test_a_project_root_this_process_may_not_read_is_not_called_orphaned(tmp_path):
+    """A sandboxed reindex gets "permission denied" for another project's folder. That is
+    not "the folder is gone", and pruning on it would delete a live session's points."""
+    locked = tmp_path / "locked"
+    (locked / "project" / ".claude" / "skills").mkdir(parents=True)
+    scope = f"project:{locked / 'project' / '.claude' / 'skills'}"
+    locked.chmod(0o000)
+    try:
+        if os.access(locked, os.X_OK):
+            pytest.skip("this user can traverse a mode-000 directory (root)")
+        assert sd.orphaned_scopes({scope}) == set()
+    finally:
+        locked.chmod(0o700)
+
+
+def test_machine_wide_scopes_are_never_orphaned(tmp_path):
+    """Only a removed catalog alias and a deleted project root qualify. A harness scope
+    whose flag is off in THIS session may be on in another one."""
+    gone = tmp_path / "gone"
+    assert sd.orphaned_scopes({"personal", "plugin", "codex-plugin", "omp-managed",
+                               "claude-synced", None, f"zcode-project:{gone}"}) \
+        == {f"zcode-project:{gone}"}

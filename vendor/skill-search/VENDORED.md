@@ -732,3 +732,16 @@ plugin-level customization layer and these engine patches.
   digest (`_payload_digest`) as a fourth tuple element, and `_point_changed` takes the desired
   payload as an optional fifth argument and reports a mismatch. A drifted point is re-embedded once.
   Covered by `tests/test_incremental_reindex.py`. Not upstream: re-apply on re-vendor.
+
+- **`skills_discovery.py` `orphaned_scopes()` + `server.py` `build_index` prune (2026-12-08):**
+  `_prunable` deletes a point only when its scope is visible to the session, which protects another
+  session's project skills. It also meant a scope nobody can see any more was never pruned: ADR-0031
+  assumed "reindex prunes points whose scope is not visible" and `catalogs.py remove` promises it, but
+  a removed alias drops out of `visible_scopes()` and its points stayed; so did the points of a
+  deleted project root. `orphaned_scopes(scopes)` names the two cases that are safe to prune from any
+  session: `catalog:<alias>` when the config is readable (or absent) and no longer names the alias,
+  and `<harness>project:<root>` when `os.stat(<root>)` says the path does not exist
+  (`FileNotFoundError`/`NotADirectoryError` only; a permission error keeps the points). `build_index`
+  adds those scopes to the set it hands `_prunable`. Harness scopes whose flag is off are deliberately
+  NOT orphaned: two sessions with different flags would delete and re-embed each other's points.
+  Covered by `tests/test_incremental_reindex.py`. Not upstream: re-apply on re-vendor.

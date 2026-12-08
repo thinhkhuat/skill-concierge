@@ -22,6 +22,14 @@ All notable changes to **skill-concierge**. Format loosely follows
   payload. Measured on the live index before the fix: 63 plugin skills pointing at a deleted version
   folder and 250 trigger points with an outdated description. The next reindex re-embeds those points
   once; reading the existing points costs about 0.3 s more on 45,546 points.
+- **A reindex prunes the points of a removed catalog and of a deleted project.** `catalogs.py remove`
+  has always said the alias's points "prune at the next reindex", but the prune rule only deleted
+  points in a scope the session can see, and removing the alias makes its scope invisible. The same
+  held for a project folder that was deleted (a removed worktree): its points stayed for good.
+  A reindex now also prunes a `catalog:<alias>` scope once the alias is gone from
+  `catalog-roots.json`, and a `…project:<root>` scope once `<root>` no longer exists. An alias the
+  config still names keeps its points while its folder is missing, and so does every alias while the
+  config cannot be read.
 
 ## [0.78.0] - 2026-11-27
 

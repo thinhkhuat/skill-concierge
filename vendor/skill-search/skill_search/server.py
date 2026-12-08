@@ -1220,7 +1220,12 @@ def build_index(force: bool = False) -> dict:
     # are invisible here, not deleted.
     changed = [(pid, d) for pid, d in desired.items()
                if _point_changed(existing.get(pid), d[1], d[2]["scope"], identity, d[2])]
-    removed = _prunable(existing, desired, sd.visible_scopes())
+    # ...plus the scopes nobody can own any more (a catalog alias the operator removed, a
+    # project folder that was deleted): invisible to every session, so the visible-scope
+    # rule above would keep their points forever.
+    prune_scopes = sd.visible_scopes()
+    prune_scopes |= sd.orphaned_scopes({stored[1] for stored in existing.values()} - prune_scopes)
+    removed = _prunable(existing, desired, prune_scopes)
 
     # Embed AND upsert per chunk — upserting all points in one call overflows Qdrant's
     # 33MB request limit once the multi-vector layer pushes the point count into the thousands.

@@ -1196,8 +1196,9 @@ def visible_scopes() -> set[str]:
     Catalog scopes (ADR-0031) are machine-wide like `personal`: the config lives
     in the machine-global durable home, so every session sees the same set and no
     cross-session prune war is possible. Removing a root from the config removes
-    its scope here, and the next reindex prunes its points via the existing
-    scope-visibility mechanism — teardown needs nothing new."""
+    its scope here; the next reindex then prunes its points through
+    `orphaned_scopes()`, because a scope that is no longer visible is exactly what
+    the visible-scope prune rule leaves alone."""
     scopes = {"personal", "plugin", f"project:{PROJECT_ROOT}"}
     if CODEX_ROOTS:
         scopes |= {"codex-personal", "codex-plugin", f"codex-project:{CODEX_PROJECT_ROOT}"}
@@ -1220,6 +1221,51 @@ def visible_scopes() -> set[str]:
     if SYNCED_ROOTS:
         scopes.add("claude-synced")
     return scopes | {f"catalog:{a}" for a in catalog_roots()}
+
+
+def _configured_catalog_aliases() -> set[str] | None:
+    """Aliases the catalog config NAMES, whether or not their folder is usable right now.
+    An absent file is the feature switched off: the empty set. None means the file is there
+    but cannot be read, so the operator's intent is unknown."""
+    if not CATALOG_ROOTS_PATH.exists():
+        return set()
+    cfg = _read_json(CATALOG_ROOTS_PATH)
+    if not isinstance(cfg, dict):
+        return None
+    return {a for a in cfg if isinstance(a, str) and not a.startswith("_")}
+
+
+def orphaned_scopes(scopes) -> set[str]:
+    """The scopes among `scopes` that no session can ever own again, so nothing will ever
+    reindex or prune their points through `visible_scopes()`:
+
+      * `catalog:<alias>` once the alias is gone from the catalog config. An alias the
+        config still names is NOT orphaned even while its folder is missing, and neither is
+        any alias while the config is unreadable: a moved clone or a half-edited file must
+        not cost a re-embed of the whole catalogue.
+      * `<harness>project:<root>` once `<root>` no longer exists (a deleted project or a
+        removed worktree). Only a definite "not there" counts; a root this process is
+        merely not allowed to look at stays, because another session may be working in it.
+
+    Every other scope is machine-wide and stays out: a harness flag set differently in two
+    sessions would otherwise make them delete and re-embed each other's points in turn."""
+    out: set[str] = set()
+    aliases = _configured_catalog_aliases()
+    for scope in scopes:
+        head, sep, rest = (scope or "").partition(":")
+        if not sep:
+            continue
+        if head == "catalog":
+            if aliases is not None and rest not in aliases:
+                out.add(scope)
+        elif head == "project" or head.endswith("-project"):
+            try:
+                os.stat(rest)
+            except (FileNotFoundError, NotADirectoryError):
+                out.add(scope)
+            except OSError:
+                pass
+    return out
 
 
 def manifest_key() -> str:
