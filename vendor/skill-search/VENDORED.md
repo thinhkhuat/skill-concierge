@@ -753,3 +753,10 @@ plugin-level customization layer and these engine patches.
   and now runs first. Covered by `tests/test_incremental_reindex.py`
   (`test_a_deleted_skill_is_pruned_even_when_embedding_the_rest_fails`). Not upstream: re-apply on
   re-vendor.
+
+- **`server.py` `search_skills` drops blank phrasings (2026-12-08):** the primary `query` was
+  embedded unconditionally (only `extra_queries` were filtered), so `""` or whitespace produced a
+  vector (the bare task prefix under an EmbeddingGemma model) and six arbitrary skills with scores.
+  Blank phrasings are now dropped from the whole list, and a call left with none returns
+  `{"error": …}` without an embed call, matching `consult_candidates`. Covered by
+  `tests/test_search_inputs.py`. Not upstream: re-apply on re-vendor.

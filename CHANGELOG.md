@@ -33,6 +33,10 @@ All notable changes to **skill-concierge**. Format loosely follows
 - **A deleted skill leaves the index even when the embedder is down.** The reindex deleted points only
   after it had embedded every changed one, so a single failed embed call skipped the deletion and the
   skill stayed in search results until a later run succeeded. Deletion now runs first.
+- **`search_skills` refuses a blank query.** An empty or whitespace-only query was embedded like any
+  other and its nearest skills came back ranked and scored as if they answered something. A blank
+  phrasing is now dropped, and a call with no phrasing left returns an error, as `consult_candidates`
+  already did.
 
 ## [0.78.0] - 2026-11-27
 

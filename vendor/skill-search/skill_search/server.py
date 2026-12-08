@@ -1466,7 +1466,12 @@ def search_skills(query: str, extra_queries: list[str] | None = None) -> str:
     than the margin) keeps its place, still marked external."""
     # group_by name + group_size=1 keeps each skill's single BEST point (on the
     # multi-vector index, its best-matching phrase point — the recall lever).
-    queries = [query] + [q for q in (extra_queries or []) if q and q.strip()]
+    # A blank phrasing still embeds to some vector, and its nearest neighbours would come
+    # back ranked and scored like an answer. Drop blanks; with nothing left, say so.
+    queries = [q for q in [query, *(extra_queries or [])] if q and q.strip()]
+    if not queries:
+        return json.dumps({"error": "query must carry at least one non-empty phrasing "
+                                    "(intent + domain terms)"})
     vectors = embed_queries(queries)
     if _search_complement_on():
         # Complement rule: a SEPARATE installed-only query alongside the external-only one
