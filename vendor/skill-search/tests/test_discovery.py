@@ -886,6 +886,34 @@ def test_manifest_key_differs_per_project(tmp_path, monkeypatch):
     assert sd.manifest_key() == a          # stable for the same root
 
 
+def test_symlinked_skill_folders_are_indexed_and_broken_ones_are_skipped(tmp_path, monkeypatch):
+    """The personal shelf is mostly symlinks into a dev folder outside the root. A link is a
+    skill named after the LINK, owned by the root it sits in, wherever its target lives; two
+    links to one target are two skills. A dangling folder link, a dangling SKILL.md link, a
+    folder that links to itself and a pair of links that point at each other are all not
+    skills, and none of them may stop the pass."""
+    root, outside = tmp_path / "personal", tmp_path / "dev-folder"
+    make_skill(root, "plain")
+    make_skill(outside, "target")
+    (root / "linked").symlink_to(outside / "target")
+    (root / "linked-twice").symlink_to(outside / "target")
+    (root / "dangling-folder").symlink_to(tmp_path / "nowhere")
+    (root / "dangling-file").mkdir()
+    (root / "dangling-file" / "SKILL.md").symlink_to(tmp_path / "nope.md")
+    (root / "loop").mkdir()
+    (root / "loop" / "self").symlink_to(root / "loop")
+    (root / "cycle-a").symlink_to(root / "cycle-b")
+    (root / "cycle-b").symlink_to(root / "cycle-a")
+    monkeypatch.setattr(sd, "PERSONAL_ROOT", root)
+    monkeypatch.setattr(sd, "SKILL_DIRS", [root])
+
+    found = {s["name"]: s for s in sd.discover_skills()}
+
+    assert set(found) == {"plain", "linked", "linked-twice"}
+    assert {s["scope"] for s in found.values()} == {"personal"}
+    assert found["linked"]["path"] == str(root / "linked" / "SKILL.md")
+
+
 def test_project_glob_is_not_recursive(tmp_path, monkeypatch):
     """REGRESSION GUARD. A `**` here would walk the whole project tree. On this
     machine that means MY-WORKBENCH/CLONED/ — 6,334 SKILL.md across 208 cloned
