@@ -1227,6 +1227,12 @@ def build_index(force: bool = False) -> dict:
     prune_scopes |= sd.orphaned_scopes({stored[1] for stored in existing.values()} - prune_scopes)
     removed = _prunable(existing, desired, prune_scopes)
 
+    # Delete FIRST: it needs no embedder. Placed after the embed loop, one failed embed
+    # call (the embedder host unreachable) skipped it, and every skill deleted from disk
+    # stayed searchable until some later run got through the whole loop.
+    if removed:
+        _qdrant.delete_points(COLLECTION, removed)
+
     # Embed AND upsert per chunk — upserting all points in one call overflows Qdrant's
     # 33MB request limit once the multi-vector layer pushes the point count into the thousands.
     for i in range(0, len(changed), EMBED_BATCH):
@@ -1235,8 +1241,6 @@ def build_index(force: bool = False) -> dict:
         pts = [{"id": pid, "vector": list(vec), "payload": payload}
                for (pid, (_text, _h, payload)), vec in zip(chunk, vecs)]
         _qdrant.upsert(COLLECTION, pts)
-    if removed:
-        _qdrant.delete_points(COLLECTION, removed)
 
     n_skills = len({d[2]["name"] for d in desired.values()})
     _write_next_skills_sidecar(skills)   # ADR-0029: unconditional, per-scope merge

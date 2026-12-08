@@ -30,6 +30,9 @@ All notable changes to **skill-concierge**. Format loosely follows
   `catalog-roots.json`, and a `…project:<root>` scope once `<root>` no longer exists. An alias the
   config still names keeps its points while its folder is missing, and so does every alias while the
   config cannot be read.
+- **A deleted skill leaves the index even when the embedder is down.** The reindex deleted points only
+  after it had embedded every changed one, so a single failed embed call skipped the deletion and the
+  skill stayed in search results until a later run succeeded. Deletion now runs first.
 
 ## [0.78.0] - 2026-11-27
 

@@ -745,3 +745,11 @@ plugin-level customization layer and these engine patches.
   adds those scopes to the set it hands `_prunable`. Harness scopes whose flag is off are deliberately
   NOT orphaned: two sessions with different flags would delete and re-embed each other's points.
   Covered by `tests/test_incremental_reindex.py`. Not upstream: re-apply on re-vendor.
+
+- **`server.py` `build_index` deletes before it embeds (2026-12-08):** the `delete_points` call sat
+  after the embed-and-upsert loop, so an exception from `embed_batch` (the embedder host
+  unreachable; the live `auto-reindex.log` ends in exactly that on 2026-12-08) skipped it, and every
+  skill removed from disk stayed searchable until a later run completed. Deletion needs no embedder
+  and now runs first. Covered by `tests/test_incremental_reindex.py`
+  (`test_a_deleted_skill_is_pruned_even_when_embedding_the_rest_fails`). Not upstream: re-apply on
+  re-vendor.

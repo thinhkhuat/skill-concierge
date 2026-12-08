@@ -186,3 +186,27 @@ def test_machine_wide_scopes_are_never_orphaned(tmp_path):
     assert sd.orphaned_scopes({"personal", "plugin", "codex-plugin", "omp-managed",
                                "claude-synced", None, f"zcode-project:{gone}"}) \
         == {f"zcode-project:{gone}"}
+
+
+# --- a run that fails part-way ---------------------------------------------
+
+def test_a_deleted_skill_is_pruned_even_when_embedding_the_rest_fails(index, monkeypatch):
+    """Deleting a point needs no embedder. With the delete placed after the embed loop, an
+    embedder outage kept every deleted skill searchable for as long as the outage lasted."""
+    index.extend([_skill("keeper"), _skill("goner")])
+    server.build_index(force=True)
+
+    index.pop()                                  # `goner` was deleted from disk
+    index.append(_skill("newcomer"))             # ...and a new skill needs embedding
+    calls = []
+
+    def embedder_down(texts):
+        calls.append(len(texts))
+        raise RuntimeError("embedder down")
+
+    monkeypatch.setattr(server, "embed_batch", embedder_down)
+    with pytest.raises(RuntimeError, match="embedder down"):
+        server.build_index()
+
+    assert calls                                 # the failure really happened mid-run
+    assert _names() == {"keeper"}
