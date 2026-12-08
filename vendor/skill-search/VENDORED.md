@@ -722,3 +722,13 @@ plugin-level customization layer and these engine patches.
   Covered by `tests/test_provenance.py`
   (`test_health_reports_an_unreachable_embedder_instead_of_raising`, store up and store down).
   Not upstream: re-apply on re-vendor.
+
+- **`server.py` incremental reindex compares the whole payload (2026-12-08):** `_point_changed`
+  looked at `content_hash`, `scope` and `provenance` only. A base point's `path` is not part of the
+  hashed text, and a trigger point's hash covers its own phrase while the point also carries the
+  skill's `description`, so both went stale for good: a plugin update that moved a byte-identical
+  SKILL.md kept the old version folder as `path`, and an edited description never reached a trigger
+  point whose phrase was unchanged. `_existing_points()` now reads each stored payload and keeps its
+  digest (`_payload_digest`) as a fourth tuple element, and `_point_changed` takes the desired
+  payload as an optional fifth argument and reports a mismatch. A drifted point is re-embedded once.
+  Covered by `tests/test_incremental_reindex.py`. Not upstream: re-apply on re-vendor.

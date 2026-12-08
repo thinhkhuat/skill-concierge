@@ -1034,44 +1034,60 @@ def _ensure_collection() -> None:
         _qdrant.create_collection(COLLECTION, vector_size())
 
 
+def _payload_digest(payload: dict) -> str:
+    """Fingerprint of everything one point's payload says, key order aside."""
+    return hashlib.md5(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
 def _existing_points() -> dict[str, tuple]:
-    """Map point-id -> (content_hash, scope, provenance) for everything indexed.
-    The hash decides what needs re-embedding; the scope decides what this process is
-    allowed to delete; the provenance says WHICH embedder built that vector (ADR-0098).
+    """Map point-id -> (content_hash, scope, provenance, payload digest) for everything
+    indexed. The hash decides what needs re-embedding; the scope decides what this process
+    is allowed to delete; the provenance says WHICH embedder built that vector (ADR-0098);
+    the digest catches a payload field that moved while those three stood still.
     Legacy points predating scope tagging carry scope=None, and every point written before
-    ADR-0098 carries provenance=None."""
+    ADR-0098 carries provenance=None.
+
+    The whole payload is read and reduced to its digest here, page by page, so the full
+    payloads of ~47k points are never held at once."""
     existing: dict[str, tuple] = {}
     if _qdrant.collection_info(COLLECTION) is None:
         return existing
     offset = None
     while True:
-        points, offset = _qdrant.scroll(
-            COLLECTION, limit=256,
-            with_payload=["content_hash", "scope", "provenance"], offset=offset)
+        points, offset = _qdrant.scroll(COLLECTION, limit=256, offset=offset)
         for p in points:
             pl = p.get("payload") or {}
-            existing[str(p["id"])] = (
-                pl.get("content_hash"), pl.get("scope"), pl.get("provenance"))
+            existing[str(p["id"])] = (pl.get("content_hash"), pl.get("scope"),
+                                      pl.get("provenance"), _payload_digest(pl))
         if offset is None:
             break
     return existing
 
 
 def _point_changed(stored: tuple | None, want_hash: str, want_scope: str,
-                   want_provenance: str) -> bool:
-    """Re-embed when the text changed, the owning scope changed, OR the stored vector was
-    built by a different embedder.
+                   want_provenance: str, want_payload: dict | None = None) -> bool:
+    """Rewrite a point when the text changed, the owning scope changed, the stored vector
+    was built by a different embedder, OR any other payload field no longer matches.
 
     The scope arm migrates legacy scope-less points onto the scoped payload; without it an
     unchanged description would keep its scope-less payload forever and be filtered out of
     every search. The provenance arm is the same idea for the embedder (ADR-0098): a point
     with no stamp predates the field and is re-embedded once, and a point stamped by another
     embedder is re-embedded because its vector is no longer comparable to this one. That is
-    what makes an embedder swap an ordinary content change rather than a migration verb."""
+    what makes an embedder swap an ordinary content change rather than a migration verb.
+
+    The payload arm covers what `content_hash` does not hash. A base point's `path` moves
+    when a plugin update puts a byte-identical SKILL.md in a new version folder; a trigger
+    point's hash covers only its own phrase, yet the point carries the skill's
+    `description`, which search returns from whichever point ranks best. Neither moved the
+    three fields above, so those payloads stayed stale for good (measured on the live index
+    2026-12-08: 63 plugin base points on a deleted version folder, 250 trigger points with a
+    description their own base point no longer had)."""
     if stored is None:
         return True
-    return (stored[0] != want_hash or stored[1] != want_scope
-            or stored[2] != want_provenance)
+    if stored[0] != want_hash or stored[1] != want_scope or stored[2] != want_provenance:
+        return True
+    return want_payload is not None and stored[3] != _payload_digest(want_payload)
 
 
 def _prunable(existing: dict[str, tuple], desired: dict, visible: set[str]) -> list[str]:
@@ -1079,8 +1095,8 @@ def _prunable(existing: dict[str, tuple], desired: dict, visible: set[str]) -> l
     can see. A point in another session's project scope is invisible here — it is
     'not mine', not 'deleted'. Legacy scope-less points stay prunable so the
     migration can clear them."""
-    return [pid for pid, (_h, scope, _prov) in existing.items()
-            if pid not in desired and (scope is None or scope in visible)]
+    return [pid for pid, stored in existing.items()
+            if pid not in desired and (stored[1] is None or stored[1] in visible)]
 
 
 def _scope_filter():
@@ -1197,13 +1213,13 @@ def build_index(force: bool = False) -> dict:
                     "content_hash": ph_h, "kind": "trigger", "scope": scope,
                     "provenance": identity, **tier})
 
-    # Embed only what's new or whose text/scope changed. Delete what's gone (incl.
+    # Embed only what's new or whose text, scope, embedder or payload changed. Delete what's gone (incl.
     # orphaned trigger slots when a description shortens, and ALL triggers if
     # MULTIVECTOR is turned off) — but ONLY within the scopes this session owns:
     # every session shares this collection, and another session's project skills
     # are invisible here, not deleted.
     changed = [(pid, d) for pid, d in desired.items()
-               if _point_changed(existing.get(pid), d[1], d[2]["scope"], identity)]
+               if _point_changed(existing.get(pid), d[1], d[2]["scope"], identity, d[2])]
     removed = _prunable(existing, desired, sd.visible_scopes())
 
     # Embed AND upsert per chunk — upserting all points in one call overflows Qdrant's

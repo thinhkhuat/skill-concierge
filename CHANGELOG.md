@@ -15,6 +15,13 @@ All notable changes to **skill-concierge**. Format loosely follows
 - **Doctor names the exception when `--health` crashes.** The "Retrieval health" row showed the first
   200 characters of the engine's stderr, which for a traceback is the header and a file path. It now
   shows the last line, where Python puts the cause.
+- **An incremental reindex repairs a stale path or description.** A point was rewritten only when its
+  embedded text, scope or embedder changed. A plugin update that moved a byte-identical SKILL.md to a
+  new version folder therefore left the old `path` in the index, and a trigger point kept the skill's
+  old `description` whenever its own phrase had not changed. The reindex now compares the whole stored
+  payload. Measured on the live index before the fix: 63 plugin skills pointing at a deleted version
+  folder and 250 trigger points with an outdated description. The next reindex re-embeds those points
+  once; reading the existing points costs about 0.3 s more on 45,546 points.
 
 ## [0.78.0] - 2026-11-27
 
