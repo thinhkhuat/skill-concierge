@@ -713,3 +713,12 @@ plugin-level customization layer and these engine patches.
   resolves to the one catalogue skill `<alias>:<name>` (frontmatter or folder name); two catalogues
   sharing it return an error naming both, and a blocklist entry on the qualified name still blocks.
   Covered by `tests/test_get_skill_folder.py`. Not upstream: re-apply on re-vendor.
+
+- **`server.py` `_health()` survives an unreachable embedder (2026-12-08):** the provenance block
+  called `current_embed_identity()` both in its `try` and in its `except`. That call needs a live
+  embed whenever the vector size is not cached (`SKILL_VECTOR_SIZE` unset, fresh process), so with
+  the embedder down the handler itself raised and `--health` ended in a traceback. The identity is
+  now resolved once, inside the guard; on failure the block reports `{"current": null, "error": …}`.
+  Covered by `tests/test_provenance.py`
+  (`test_health_reports_an_unreachable_embedder_instead_of_raising`, store up and store down).
+  Not upstream: re-apply on re-vendor.

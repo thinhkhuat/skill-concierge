@@ -1692,12 +1692,19 @@ def _health() -> dict:
     # This is the check whose absence let the 2026-11-07 cutover pass: `embedder.reachable`
     # above probes the QUERY backend, so an index built by the previous embedder read as
     # perfectly healthy. Provenance and reachability are different questions.
+    #
+    # The identity itself needs a live embed in a process that has not cached the vector
+    # size (every CLI `--health`), so it is resolved INSIDE the guard: with the embedder
+    # down it is unknowable, and reporting that (`current: None`) is the job — raising here
+    # killed the whole report with a traceback during the outage it exists to describe.
+    current = None
     try:
+        current = current_embed_identity()
         total = _qdrant.count(COLLECTION)
         stale = _qdrant.count(COLLECTION, filter={
-            "must_not": [{"key": "provenance", "match": {"value": current_embed_identity()}}]})
+            "must_not": [{"key": "provenance", "match": {"value": current}}]})
         report["embedder_provenance"] = {
-            "current": current_embed_identity(), "stale_points": stale,
+            "current": current, "stale_points": stale,
             "total_points": total, "ok": stale == 0,
         }
         if stale:
@@ -1706,8 +1713,7 @@ def _health() -> dict:
                 f"the one serving queries — run reindex() (no --rebuild needed: provenance is "
                 f"repaired incrementally)")
     except Exception as e:
-        report["embedder_provenance"] = {"current": current_embed_identity(),
-                                         "error": str(e)}
+        report["embedder_provenance"] = {"current": current, "error": str(e)}
 
     # Freshness: when was the index last built, and has disk changed since?
     # Which build we run is a FACT about this process, true with or without an index, so

@@ -5,6 +5,14 @@ All notable changes to **skill-concierge**. Format loosely follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **`skill-search --health` reports an unreachable embedder instead of crashing.** In a process with
+  no cached vector size (every CLI `--health`, which is how doctor asks), the provenance check needed
+  a live embed, raised when the embedder was down, and raised again inside its own error handler. The
+  command printed a traceback and no report. It now returns `degraded`, names the embedder, and sets
+  `embedder_provenance.current` to `null` with the error beside it.
+
 ## [0.78.0] - 2026-11-27
 
 ### Added

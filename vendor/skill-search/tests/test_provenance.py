@@ -93,3 +93,36 @@ def test_health_reports_provenance_counts():
     if "error" not in prov:
         assert prov["stale_points"] == 0
         assert prov["ok"] is True
+
+
+# --- health survives the outage it exists to report ------------------------
+
+@pytest.mark.parametrize("store_up", [True, False])
+def test_health_reports_an_unreachable_embedder_instead_of_raising(store_up, tmp_path, monkeypatch):
+    """A fresh process (the CLI `--health` doctor runs, or a just-started MCP server) has no
+    cached vector size, so the provenance block's `current_embed_identity()` needs a live
+    embed. With the embedder unreachable it raised, and it raised again inside its own
+    `except`, so `--health` died with a traceback and no report at the one moment the
+    report matters. Health must come back `degraded` and name the embedder."""
+    monkeypatch.delenv("SKILL_VECTOR_SIZE", raising=False)
+    monkeypatch.setattr(server, "_vsize", None)
+    monkeypatch.setattr(server, "_embed_identity", None)
+    monkeypatch.setattr(server, "META_PATH", tmp_path / "meta.json")
+    calls = []
+
+    def embedder_down(texts):
+        calls.append(texts)
+        raise RuntimeError("embedder down")
+
+    monkeypatch.setattr(server, "embed_queries", embedder_down)
+    if not store_up:
+        monkeypatch.setattr(server, "_qdrant", server._Store("http://127.0.0.1:1"))
+
+    report = server._health()
+
+    assert calls                                        # the outage path was really taken
+    assert report["status"] == "degraded"
+    assert report["embedder"]["reachable"] is False
+    assert any("embedding backend" in i for i in report["issues"])
+    prov = report["embedder_provenance"]
+    assert prov["current"] is None and "error" in prov   # unknowable, said so, not raised
