@@ -449,6 +449,28 @@ def test_discover_skill_paths_never_leaves_tmp_root_by_default():
     assert sd.discover_skill_paths() == []
 
 
+def test_discovery_globs_nothing_outside_the_tmp_root(tmp_path, monkeypatch):
+    """The guard above only bites on a machine that HAS skills in the unpinned place, so it
+    stayed green wherever the leak was invisible. This one records every glob pattern a
+    discovery pass issues and fails on any that points outside the test's own tmp root,
+    whatever the machine holds. Regression: the Hermes plugin shelf
+    (`~/.hermes/plugins/*/skills/*/SKILL.md`) and its config.yaml were never pinned, so on a
+    machine with Hermes plugins 14 discovery/indexing tests indexed the operator's real
+    skills."""
+    seen = []
+    real_glob = sd.glob.glob
+
+    def recording_glob(pattern, **kw):
+        seen.append(str(pattern))
+        return real_glob(pattern, **kw)
+
+    monkeypatch.setattr(sd.glob, "glob", recording_glob)
+    sd.discover_skills()
+    assert seen                                         # the recorder was reached
+    assert [p for p in seen if not p.startswith(str(tmp_path))] == []
+    assert str(sd.HERMES_CONFIG_YAML).startswith(str(tmp_path))
+
+
 def test_discover_dedup_precedence_personal_wins(tmp_path, monkeypatch):
     personal, project = tmp_path / "personal", tmp_path / "project"
     make_skill(personal, "dup", desc="PERSONAL")

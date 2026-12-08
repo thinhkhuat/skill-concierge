@@ -214,6 +214,20 @@ def _isolate_harness_roots(tmp_path, monkeypatch):
     monkeypatch.setattr(skills_discovery, "DSH_PROJECT_ROOT", tmp_path / "dsh-project")
     monkeypatch.setattr(skills_discovery, "CLINE_PERSONAL_ROOT", tmp_path / "cline-personal")
     monkeypatch.setattr(skills_discovery, "CLINE_PROJECT_ROOT", tmp_path / "cline-project")
+    # ADR-0100 Hermes seams. The plugin shelf is globbed through HERMES_PLUGIN_GLOB and
+    # filtered by config.yaml, neither of which goes through SKILL_DIRS, so pinning
+    # SKILL_DIRS alone left both reading the live machine: with Hermes plugins installed,
+    # 14 discovery/indexing tests indexed the operator's real plugin skills (2026-12-08
+    # baseline: 14 failed). Guarded by test_discovery_globs_nothing_outside_the_tmp_root.
+    hermes_home = tmp_path / "hermes-home"
+    monkeypatch.setattr(skills_discovery, "_HERMES_HOME", hermes_home)
+    monkeypatch.setattr(skills_discovery, "HERMES_PERSONAL_ROOT", hermes_home / "skills")
+    monkeypatch.setattr(skills_discovery, "HERMES_PROJECT_ROOT", tmp_path / "hermes-project")
+    monkeypatch.setattr(skills_discovery, "_HERMES_SHELF_DIRS",
+                        (hermes_home / "skills", tmp_path / "hermes-project"))
+    monkeypatch.setattr(skills_discovery, "HERMES_PLUGIN_GLOB",
+                        str(hermes_home / "plugins" / "*" / "skills" / "*" / "SKILL.md"))
+    monkeypatch.setattr(skills_discovery, "HERMES_CONFIG_YAML", hermes_home / "config.yaml")
     # Claude account-synced skills (~/.claude/skills/synced/<bucket>/<name>/SKILL.md).
     monkeypatch.setattr(skills_discovery, "SYNCED_ROOT", tmp_path / "claude-synced", raising=False)
     # ADR-0052 enablement seams: root-relative plugin enumeration reads the Claude
