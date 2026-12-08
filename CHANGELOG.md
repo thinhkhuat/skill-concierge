@@ -36,7 +36,11 @@ All notable changes to **skill-concierge**. Format loosely follows
   `~/.cache/skill-search/project-volumes.json` ([caveats §38](docs/caveats.md)).
 - **A deleted skill leaves the index even when the embedder is down.** The reindex deleted points only
   after it had embedded every changed one, so a single failed embed call skipped the deletion and the
-  skill stayed in search results until a later run succeeded. Deletion now runs first.
+  skill stayed in search results until a later run succeeded. Deletion now runs first, before
+  anything asks the embedder: a fresh process (`--reindex`, `doctor --fix`, the session-start
+  reindex) used to ask it for the vector size before deleting, so an outage still stopped the run
+  with nothing deleted. A full rebuild (`--rebuild`) is the opposite case: it now asks the embedder
+  before it drops the collection, so an outage leaves the old index in place.
 - **`search_skills` refuses a blank query.** An empty or whitespace-only query was embedded like any
   other and its nearest skills came back ranked and scored as if they answered something. A blank
   phrasing is now dropped, and a call with no phrasing left returns an error, as `consult_candidates`

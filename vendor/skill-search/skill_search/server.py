@@ -1214,30 +1214,14 @@ def build_index(force: bool = False) -> dict:
     _LLM_TRIG_CACHE = None              # ...and the utterance corpus: an in-process reindex must not embed a stale one
     skills = discover_skills()
 
-    # Guard the embedder-swap footgun: a collection built at one dimension can't
-    # take vectors of another. Tell the user to rebuild instead of failing cryptically.
-    if not force:
-        cdim = _collection_dim()
-        if cdim is not None and cdim != vector_size():
-            raise RuntimeError(
-                f"embedding dimension changed ({cdim} -> {vector_size()}); the index "
-                f"was built with a different embedder. Rerun with force=True (--rebuild).")
-
-    if force and _qdrant.collection_info(COLLECTION) is not None:
-        _qdrant.delete_collection(COLLECTION)
-    _ensure_collection()
-
-    existing = {} if force else _existing_points()
-
     # Desired end state: point-id -> (text-to-embed, content_hash, payload).
     # Each skill gets ONE base point (name+desc+body); with MULTIVECTOR on it also gets one
     # TRIGGER point per intent phrase from its description and (SKILL_BODY_TRIGGERS) its
     # body's labeled decision-sections, MAX-pooled at query time via group_by name. Stable
     # per-(skill, slot) ids keep reindex incremental and reindex-safe (a plain reindex
     # maintains the trigger layer — no separate overlay/reapply needed).
+    # `provenance` is stamped further down: it needs the embedder, and the delete must not.
     desired: dict[str, tuple] = {}
-    # One token per build, stamped on every point this build writes (ADR-0098).
-    identity = current_embed_identity()
     for s in skills:
         text = _doc_embed_text(_skill_text(s))
         h = _content_hash(text)
@@ -1252,7 +1236,7 @@ def build_index(force: bool = False) -> dict:
         desired[_point_id(s["name"])] = (text, h, {
             "name": s["name"], "description": s["description"],
             "path": s["path"], "content_hash": h, "kind": "base", "scope": scope,
-            "provenance": identity, **tier, **synced})
+            **tier, **synced})
         if MULTIVECTOR:
             for i, ph in enumerate(_trigger_phrases(s)):
                 ph = _trigger_embed_text(s["name"], ph)
@@ -1260,15 +1244,24 @@ def build_index(force: bool = False) -> dict:
                 desired[_point_id(f"{s['name']}::trig::{i}")] = (ph, ph_h, {
                     "name": s["name"], "description": s["description"],
                     "content_hash": ph_h, "kind": "trigger", "scope": scope,
-                    "provenance": identity, **tier})
+                    **tier})
 
-    # Embed only what's new or whose text, scope, embedder or payload changed. Delete what's gone (incl.
-    # orphaned trigger slots when a description shortens, and ALL triggers if
-    # MULTIVECTOR is turned off) — but ONLY within the scopes this session owns:
+    # --- Phase 1, no embedder: read what is stored and delete what is gone. -----------------
+    # Delete FIRST. Nothing above or in this phase asks the embedder for anything, so a
+    # skill deleted from disk leaves the index even when the embedder host is unreachable,
+    # in a fresh process too (which is how `--reindex`, `doctor --fix` and the session-start
+    # reindex run). The vector size and the embed identity are asked for only after it.
+    if force:
+        # A rebuild drops the collection, so here the embedder is asked BEFORE anything is
+        # touched: with it down there would be nothing to put back.
+        vector_size()
+        if _qdrant.collection_info(COLLECTION) is not None:
+            _qdrant.delete_collection(COLLECTION)
+    existing = {} if force else _existing_points()
+    # Delete what's gone (incl. orphaned trigger slots when a description shortens, and ALL
+    # triggers if MULTIVECTOR is turned off) — but ONLY within the scopes this session owns:
     # every session shares this collection, and another session's project skills
     # are invisible here, not deleted.
-    changed = [(pid, d) for pid, d in desired.items()
-               if _point_changed(existing.get(pid), d[1], d[2]["scope"], identity, d[2])]
     # ...plus the scopes nobody can own any more (a catalog alias the operator removed, a
     # project folder that was deleted): invisible to every session, so the visible-scope
     # rule above would keep their points forever.
@@ -1277,12 +1270,26 @@ def build_index(force: bool = False) -> dict:
                                        _read_project_volumes())
     removed = _prunable(existing, desired, prune_scopes)
     _record_project_volumes({d[2]["scope"] for d in desired.values()})
-
-    # Delete FIRST: it needs no embedder. Placed after the embed loop, one failed embed
-    # call (the embedder host unreachable) skipped it, and every skill deleted from disk
-    # stayed searchable until some later run got through the whole loop.
     if removed:
         _qdrant.delete_points(COLLECTION, removed)
+
+    # --- Phase 2, needs the embedder. ------------------------------------------------------
+    # Guard the embedder-swap footgun: a collection built at one dimension can't
+    # take vectors of another. Tell the user to rebuild instead of failing cryptically.
+    cdim = _collection_dim()
+    if cdim is not None and cdim != vector_size():
+        raise RuntimeError(
+            f"embedding dimension changed ({cdim} -> {vector_size()}); the index "
+            f"was built with a different embedder. Rerun with force=True (--rebuild).")
+    _ensure_collection()
+
+    # One token per build, stamped on every point this build writes (ADR-0098).
+    identity = current_embed_identity()
+    for _text, _hash, payload in desired.values():
+        payload["provenance"] = identity
+    # Embed only what's new or whose text, scope, embedder or payload changed.
+    changed = [(pid, d) for pid, d in desired.items()
+               if _point_changed(existing.get(pid), d[1], d[2]["scope"], identity, d[2])]
 
     # Embed AND upsert per chunk — upserting all points in one call overflows Qdrant's
     # 33MB request limit once the multi-vector layer pushes the point count into the thousands.

@@ -525,3 +525,44 @@ def test_a_deleted_skill_is_pruned_even_when_embedding_the_rest_fails(index, mon
 
     assert calls                                 # the failure really happened mid-run
     assert _names() == {"keeper"}
+
+
+def _embedder_down(monkeypatch):
+    """A fresh process with no pinned vector size and an embedder that does not answer:
+    how a session-start reindex, `--reindex` and `doctor --fix` meet an outage."""
+    def down(*args, **kwargs):
+        raise RuntimeError("embedder down")
+
+    monkeypatch.delenv("SKILL_VECTOR_SIZE", raising=False)
+    monkeypatch.setattr(server, "_vsize", None)
+    monkeypatch.setattr(server, "_embed_identity", None)
+    monkeypatch.setattr(server, "embed_queries", down)
+    monkeypatch.setattr(server, "embed_batch", down)
+
+
+def test_a_deleted_skill_is_pruned_when_the_embedder_is_down_from_the_start(index, monkeypatch):
+    """The test above fails the embedder mid-run, in a process that already knows the vector
+    size. A fresh process asks the embedder for that size first, so an outage stopped the
+    run before the delete and the deleted skill stayed searchable all the same."""
+    index.extend([_skill("keeper"), _skill("goner")])
+    server.build_index(force=True)
+
+    index.pop()                                  # `goner` was deleted from disk
+    _embedder_down(monkeypatch)
+    with pytest.raises(RuntimeError, match="embedder down"):
+        server.build_index()
+
+    assert _names() == {"keeper"}
+
+
+def test_a_rebuild_with_the_embedder_down_leaves_the_old_index_in_place(index, monkeypatch):
+    """A full rebuild drops the collection and embeds everything again. With no embedder
+    there is nothing to put back, so the drop must not happen."""
+    index.extend([_skill("keeper"), _skill("other")])
+    server.build_index(force=True)
+
+    _embedder_down(monkeypatch)
+    with pytest.raises(RuntimeError, match="embedder down"):
+        server.build_index(force=True)
+
+    assert _names() == {"keeper", "other"}

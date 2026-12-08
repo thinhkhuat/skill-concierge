@@ -760,8 +760,18 @@ plugin-level customization layer and these engine patches.
   after the embed-and-upsert loop, so an exception from `embed_batch` (the embedder host
   unreachable; the live `auto-reindex.log` ends in exactly that on 2026-12-08) skipped it, and every
   skill removed from disk stayed searchable until a later run completed. Deletion needs no embedder
-  and now runs first. Covered by `tests/test_incremental_reindex.py`
-  (`test_a_deleted_skill_is_pruned_even_when_embedding_the_rest_fails`). Not upstream: re-apply on
+  and now runs first, as phase 1 of `build_index`: discovery, the desired point ids, the stored
+  points, the prune set and `delete_points`, none of which calls the embedder. The dimension guard,
+  `_ensure_collection()` and `current_embed_identity()` moved to phase 2, after the delete, and the
+  `provenance` field is stamped on the desired payloads there; they each call `vector_size()`, which
+  probes the embedder in any process that has not cached the size, so with them ahead of the delete
+  a fresh process with the embedder down deleted nothing. A dimension mismatch therefore raises
+  after the delete, not before. With `force=True` the order is the reverse on purpose: `vector_size()`
+  is called before `delete_collection`, so a rebuild with the embedder down leaves the old index.
+  Covered by `tests/test_incremental_reindex.py`
+  (`test_a_deleted_skill_is_pruned_even_when_embedding_the_rest_fails`,
+  `test_a_deleted_skill_is_pruned_when_the_embedder_is_down_from_the_start`,
+  `test_a_rebuild_with_the_embedder_down_leaves_the_old_index_in_place`). Not upstream: re-apply on
   re-vendor.
 
 - **`server.py` `search_skills` drops blank phrasings (2026-12-08):** the primary `query` was
