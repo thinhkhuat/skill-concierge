@@ -14,3 +14,9 @@ for _k in list(os.environ):
 # tier alias against ~/.commandcode/config.json by default; a test that needs a named pool monkeypatches
 # AGENT_BRIDGE_CONFIG at a fixture file (see test_commandcode_agent_bridge.py).
 os.environ["AGENT_BRIDGE_CONFIG"] = "/nonexistent/cmd-agent-bridge-tests/config.json"
+
+# Nor the machine-local engine settings. scripts/engine_env.py merges
+# ~/.claude/skill-concierge/engine-env.json (ADR-0099) under .mcp.json, so on a machine that has
+# the file its keys replaced the sentinels test_engine_env.py pins and two tests failed. The
+# launcher reads the same variable, so its subprocess tests are covered too.
+os.environ["SKILL_CONCIERGE_ENGINE_ENV"] = "/nonexistent/skill-concierge-tests/engine-env.json"

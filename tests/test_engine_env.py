@@ -117,3 +117,10 @@ def test_setup_sh_forwards_the_embedder_endpoint_and_token_to_the_owner():
     assert "SKILL_EMBED_MODEL" in env_block
     assert "SKILL_OLLAMA_URL" in env_block, "owner would fall back to localhost"
     assert "SKILL_EMBED_TOKEN" in env_block, "owner would send no bearer to a protected endpoint"
+
+
+def test_the_machine_local_engine_file_is_never_the_operators_own_under_tests():
+    """engine_env() also reads a machine-local file (ADR-0099). Left at its default it is the
+    operator's live ~/.claude/skill-concierge/engine-env.json, whose keys then stand in for the
+    sentinels above: on a machine that has that file, two tests here failed and none said why."""
+    assert Path.home() not in ENGINE_ENV.LOCAL_ENV_PATH.parents
