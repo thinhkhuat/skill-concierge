@@ -264,7 +264,8 @@ CLAUDE_PROJECTS_FILE = Path(os.environ.get(
 # comments). Every catalog skill indexes as `<alias>:<dirname>` under scope
 # `catalog:<alias>` and its points carry `tier: "external"` so the per-turn
 # enforcer can exclude them (search-only tier). Absent/malformed file -> {} ->
-# byte-identical behavior: absence IS the off-switch (ADR-0030 idiom).
+# byte-identical behavior: absence IS the off-switch (ADR-0030 idiom). The off-switch
+# stops discovery and search; it prunes nothing (see `orphaned_scopes()`).
 CATALOG_ROOTS_PATH = Path(os.environ.get(
     "SKILL_CONCIERGE_CATALOG_ROOTS",
     Path.home() / ".claude" / "skill-concierge" / "catalog-roots.json"))
@@ -1225,27 +1226,62 @@ def visible_scopes() -> set[str]:
 
 def _configured_catalog_aliases() -> set[str] | None:
     """Aliases the catalog config NAMES, whether or not their folder is usable right now.
-    An absent file is the feature switched off: the empty set. None means the file is there
-    but cannot be read, so the operator's intent is unknown."""
-    if not CATALOG_ROOTS_PATH.exists():
-        return set()
+    None means the operator's intent is unknown: the file is absent, unreadable or malformed.
+    An absent file switches catalogs off for discovery and search, but it removes nothing."""
     cfg = _read_json(CATALOG_ROOTS_PATH)
     if not isinstance(cfg, dict):
         return None
     return {a for a in cfg if isinstance(a, str) and not a.startswith("_")}
 
 
-def orphaned_scopes(scopes) -> set[str]:
-    """The scopes among `scopes` that no session can ever own again, so nothing will ever
-    reindex or prune their points through `visible_scopes()`:
+def _project_scope_root(scope) -> str | None:
+    """The root folder a `<harness>project:<root>` scope names; None for every other scope."""
+    head, sep, root = (scope or "").partition(":")
+    return root if sep and root and (head == "project" or head.endswith("-project")) else None
 
-      * `catalog:<alias>` once the alias is gone from the catalog config. An alias the
-        config still names is NOT orphaned even while its folder is missing, and neither is
-        any alias while the config is unreadable: a moved clone or a half-edited file must
-        not cost a re-embed of the whole catalogue.
-      * `<harness>project:<root>` once `<root>` no longer exists (a deleted project or a
-        removed worktree). Only a definite "not there" counts; a root this process is
-        merely not allowed to look at stays, because another session may be working in it.
+
+def volume_of(path) -> str | None:
+    """Mount point of the volume that holds `path` right now; None when `path` does not resolve."""
+    try:
+        p = os.path.realpath(path, strict=True)
+    except OSError:
+        return None
+    while not os.path.ismount(p) and os.path.dirname(p) != p:
+        p = os.path.dirname(p)
+    return p
+
+
+def project_volume(scope) -> str | None:
+    """`volume_of()` the root a project scope names; None for any other scope or a missing root."""
+    root = _project_scope_root(scope)
+    return volume_of(root) if root else None
+
+
+def _definitely_missing(path) -> bool:
+    """True only on "no such file". "Not allowed to look" and an I/O error are not that."""
+    try:
+        os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        pass
+    return False
+
+
+def orphaned_scopes(scopes, project_volumes: dict) -> set[str]:
+    """The scopes among `scopes` that no session can ever own again, so nothing will ever
+    reindex or prune their points through `visible_scopes()`. A scope is orphaned on PROOF
+    that its owner is gone, never on a failure to find it:
+
+      * `catalog:<alias>` once a config that can be read no longer names the alias. An alias
+        the config still names is NOT orphaned even while its folder is missing, and no alias
+        is while the config is absent, unreadable or malformed: a moved clone, a half-edited
+        file or a config on a drive that is away must not cost a re-embed of the catalogue.
+      * `<harness>project:<root>` once `<root>` is missing from a volume that is mounted.
+        `project_volumes` is {scope: mount point} as recorded while each root was indexed. A
+        missing root proves a deletion only while that mount point is a mounted volume: an
+        ejected drive takes the root with it too. A scope with no record, a volume that is
+        away, and a root this process may not look at all stay.
 
     Every other scope is machine-wide and stays out: a harness flag set differently in two
     sessions would otherwise make them delete and re-embed each other's points in turn."""
@@ -1253,18 +1289,16 @@ def orphaned_scopes(scopes) -> set[str]:
     aliases = _configured_catalog_aliases()
     for scope in scopes:
         head, sep, rest = (scope or "").partition(":")
-        if not sep:
-            continue
-        if head == "catalog":
+        if head == "catalog" and sep:
             if aliases is not None and rest not in aliases:
                 out.add(scope)
-        elif head == "project" or head.endswith("-project"):
-            try:
-                os.stat(rest)
-            except (FileNotFoundError, NotADirectoryError):
-                out.add(scope)
-            except OSError:
-                pass
+            continue
+        root, volume = _project_scope_root(scope), project_volumes.get(scope)
+        # Prune rule: absence counts only on a mounted volume. The volume is asked before AND
+        # after the look, so one that mounts or ejects mid-check cannot turn into a deletion.
+        if (root and volume and os.path.ismount(volume) and _definitely_missing(root)
+                and os.path.ismount(volume)):
+            out.add(scope)
     return out
 
 

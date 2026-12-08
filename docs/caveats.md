@@ -907,3 +907,31 @@ far-future mtime and their throttle never expires.
 **Do:** keep that file in place. Delete it only once no copy older than 0.78.0 is on disk (every harness plugin cache
 included) or in a running session. When a self-heal that writes shared state turns out to be destructive, rename its
 stamp in the fixing release rather than relying on every session being restarted.
+
+## §38 — A reindex deletes points only on proof that their owner is gone (2026-12-08)
+
+**What happens.** Every session shares one index, and a reindex also prunes scopes that no session can own again: a
+removed catalog and a deleted project. "I cannot find it" is not "it is gone". An ejected drive takes a project folder
+with it, and often its own mount point too, which from outside looks exactly like a deleted project. A missing
+`catalog-roots.json` looks exactly like a config with no catalogs. Pruning on either costs a live session its points
+and, for a catalog, a re-embed of tens of thousands of points.
+
+**The rule** (`skills_discovery.orphaned_scopes()`):
+
+- **A project scope** (`project:<root>`, `codex-project:<root>`, …) is pruned only when `<root>` is missing **and** the
+  volume that held it is mounted. Each reindex records the mount point of every project root it indexes in
+  `~/.cache/skill-search/project-volumes.json` (beside the manifests, so `SKILL_META_PATH` moves both). A missing root
+  counts as deleted only while that recorded mount point is a mounted volume, checked before and after the look. A
+  volume that is away, a mount point left behind as an empty folder, a permission error, an I/O error and a root with
+  no record all keep the points.
+- **A catalog scope** (`catalog:<alias>`) is pruned only when `catalog-roots.json` can be read and no longer names the
+  alias. An absent, unreadable or malformed file removes nothing. This narrows one line of
+  [ADR-0031](adr/0031-external-catalog-roots.md): removing a root still prunes it, removing the whole file does not.
+
+**Limits, stated plainly.** Points indexed before the record existed have no entry, so a project deleted before this
+rule shipped is never pruned by a reindex; neither is one whose record was lost with the cache. The record names a
+mount point, not a disk: a different disk mounted at the same mount point is taken for the original.
+
+**Do:** to drop every catalog, leave `{}` in `catalog-roots.json` (`catalogs.py remove` does this for the last alias);
+do not delete the file. To drop the points of a project that predates the record, run a full rebuild (`--rebuild`,
+which recreates the collection and re-embeds everything); a plain reindex will not guess.

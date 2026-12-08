@@ -8,6 +8,8 @@ tests are about which points exist and what their payloads say, not about vector
 import json
 import os
 import shutil
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -23,10 +25,17 @@ def _skill(name, scope="personal", path=None, desc=DESC, body="Body text."):
 
 
 @pytest.fixture
-def index(monkeypatch):
+def volumes_file(tmp_path):
+    """Where this test's index keeps the volume of each project root it has indexed."""
+    return tmp_path / "project-volumes.json"
+
+
+@pytest.fixture
+def index(monkeypatch, volumes_file):
     """The mutable list of skills discovery will report, wired to a scratch collection."""
     collection = f"incremental_reindex_test_{os.getpid()}"
     skills = []
+    monkeypatch.setattr(server, "PROJECT_VOLUMES_PATH", volumes_file)
     monkeypatch.setattr(server, "discover_skills", lambda: [dict(s) for s in skills])
     monkeypatch.setattr(server, "COLLECTION", collection)
     monkeypatch.setattr(server, "embed_batch",
@@ -174,7 +183,7 @@ def test_a_project_root_this_process_may_not_read_is_not_called_orphaned(tmp_pat
     try:
         if os.access(locked, os.X_OK):
             pytest.skip("this user can traverse a mode-000 directory (root)")
-        assert sd.orphaned_scopes({scope}) == set()
+        assert sd.orphaned_scopes({scope}, {scope: sd.volume_of(tmp_path)}) == set()
     finally:
         locked.chmod(0o700)
 
@@ -183,9 +192,161 @@ def test_machine_wide_scopes_are_never_orphaned(tmp_path):
     """Only a removed catalog alias and a deleted project root qualify. A harness scope
     whose flag is off in THIS session may be on in another one."""
     gone = tmp_path / "gone"
-    assert sd.orphaned_scopes({"personal", "plugin", "codex-plugin", "omp-managed",
-                               "claude-synced", None, f"zcode-project:{gone}"}) \
+    volume = sd.volume_of(tmp_path)        # every scope gets the same proof: only the kind decides
+    scopes = {"personal", "plugin", "codex-plugin", "omp-managed",
+              "claude-synced", None, f"zcode-project:{gone}"}
+    assert sd.orphaned_scopes(scopes, {scope: volume for scope in scopes if scope}) \
         == {f"zcode-project:{gone}"}
+
+
+# --- a missing folder is a deleted folder only while its volume is there to ask ------
+
+@pytest.fixture
+def volume(tmp_path, monkeypatch):
+    """A folder the OS reports as a mounted volume, until the test ejects it."""
+    mount = Path(os.path.realpath(tmp_path)) / "Volumes" / "ext"
+    mount.mkdir(parents=True)
+    state = {"mounted": True}
+    real_ismount = os.path.ismount
+    monkeypatch.setattr(os.path, "ismount", lambda p: (
+        state["mounted"] and os.fspath(p) == str(mount)) or real_ismount(p))
+
+    def eject(leave_stub=False):
+        """Take the volume away. Some systems keep an empty folder where it was mounted."""
+        state["mounted"] = False
+        shutil.rmtree(mount)
+        if leave_stub:
+            mount.mkdir()
+
+    return SimpleNamespace(path=mount, eject=eject)
+
+
+def _index_then_work_elsewhere(index, scope):
+    """Index one skill of `scope`, then stop reporting it, as a session in another project does."""
+    index.extend([_skill("proj-skill", scope=scope), _skill("stays")])
+    server.build_index(force=True)
+    del index[0]
+
+
+@pytest.mark.parametrize("leaves_stub", [False, True])
+def test_points_of_a_project_on_an_unmounted_volume_are_kept(index, volume, leaves_stub):
+    """An ejected drive takes the project folder with it, and often its own mount point too.
+    From the outside that is exactly what a deleted project looks like. The session that
+    works there is only away, and its points must still be there when the drive is back."""
+    root = volume.path / "project" / ".claude" / "skills"
+    root.mkdir(parents=True)
+    _index_then_work_elsewhere(index, f"project:{root}")
+
+    volume.eject(leaves_stub)
+    server.build_index()
+
+    assert _names() == {"proj-skill", "stays"}
+
+
+def test_points_of_a_project_deleted_from_a_mounted_volume_are_pruned(index, volume):
+    """The same drive, still attached, with the project folder removed from it. The volume
+    is there to ask and says the folder is gone: that is a deletion."""
+    root = volume.path / "project" / ".claude" / "skills"
+    root.mkdir(parents=True)
+    _index_then_work_elsewhere(index, f"project:{root}")
+
+    shutil.rmtree(volume.path / "project")
+    server.build_index()
+
+    assert _names() == {"stays"}
+
+
+def test_points_of_a_project_whose_volume_was_never_recorded_are_kept(index):
+    """With no record of the volume a root lived on, a deleted folder and an absent drive
+    cannot be told apart. Unknown is not gone."""
+    _index_then_work_elsewhere(index, "project:/no/such/volume/project/.claude/skills")
+
+    server.build_index()
+
+    assert _names() == {"proj-skill", "stays"}
+
+
+@pytest.mark.parametrize("record", [None, "{ this is not json", '["a", "list"]'])
+def test_a_lost_or_unreadable_volume_record_keeps_the_points(index, tmp_path, volumes_file, record):
+    """The record is a small file and can be lost with the cache or cut short mid-write.
+    Losing it must cost the ability to prune, never the points."""
+    root = tmp_path / "worktree" / ".claude" / "skills"
+    root.mkdir(parents=True)
+    _index_then_work_elsewhere(index, f"project:{root}")
+
+    volumes_file.unlink(missing_ok=True)
+    if record is not None:
+        volumes_file.write_text(record)
+    shutil.rmtree(tmp_path / "worktree")
+    server.build_index()
+
+    assert _names() == {"proj-skill", "stays"}
+
+
+def test_a_root_behind_a_permission_error_is_not_called_orphaned(tmp_path, monkeypatch):
+    """A parent mount that answers "permission denied" (a sandbox, a locked network share)
+    has said nothing about the folder under it, even when that folder really is gone."""
+    root = tmp_path / "project" / ".claude" / "skills"      # never created: truly missing
+    scope = f"project:{root}"
+    asked, real_stat = [], os.stat
+
+    def denied(path, *args, **kwargs):
+        if os.fspath(path) == str(root):
+            asked.append(path)
+            raise PermissionError(13, "Permission denied", str(root))
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", denied)
+
+    assert sd.orphaned_scopes({scope}, {scope: sd.volume_of(tmp_path)}) == set()
+    assert asked, "the root was never looked at, so the permission error decided nothing"
+
+
+@pytest.mark.parametrize("mounted_before_the_look", [True, False])
+def test_a_volume_that_changes_while_the_root_is_looked_at_proves_nothing(
+        tmp_path, monkeypatch, mounted_before_the_look):
+    """A drive ejected mid-check answers "mounted" first and "no such folder" a moment
+    later. A drive still mounting at login answers "no such folder" first and "mounted" a
+    moment later. In both orders each answer is true and together they prove nothing."""
+    root = tmp_path / "project" / ".claude" / "skills"      # never created: truly missing
+    scope = f"project:{root}"
+    looked, real_stat = [], os.stat
+
+    def stat(path, *args, **kwargs):
+        if os.fspath(path) == str(root):
+            looked.append(path)
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", stat)
+    monkeypatch.setattr(os.path, "ismount", lambda p: bool(looked) != mounted_before_the_look)
+
+    assert sd.orphaned_scopes({scope}, {scope: str(tmp_path)}) == set()
+
+
+def test_a_root_missing_from_a_volume_that_stays_mounted_is_orphaned(tmp_path):
+    """The positive control for the tests above: same missing root, a volume that is there."""
+    scope = f"project:{tmp_path / 'project' / '.claude' / 'skills'}"
+
+    assert sd.orphaned_scopes({scope}, {scope: sd.volume_of(tmp_path)}) == {scope}
+
+
+def test_a_missing_catalog_config_keeps_every_catalog_point(index, tmp_path, monkeypatch):
+    """No config file says nothing about which catalogs the operator wants: it may sit on a
+    drive that is away, or a sync may not have put it back yet. Only a config that can be
+    read and no longer names an alias removes that alias's points."""
+    root = tmp_path / "catalog"
+    root.mkdir()
+    config = tmp_path / "catalog-roots.json"
+    config.write_text(json.dumps({"kept": {"path": str(root)}}))
+    monkeypatch.setattr(sd, "CATALOG_ROOTS_PATH", config)
+    index.extend([_skill("kept:demo", scope="catalog:kept"), _skill("stays")])
+    server.build_index(force=True)
+
+    config.unlink()
+    del index[0]                     # no config, so discovery reports no catalog skill
+    server.build_index()
+
+    assert _names() == {"kept:demo", "stays"}
 
 
 # --- a run that fails part-way ---------------------------------------------

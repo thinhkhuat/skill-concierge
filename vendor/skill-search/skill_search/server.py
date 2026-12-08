@@ -238,6 +238,10 @@ _LLM_TRIG_PATH = os.path.expandvars(os.environ.get(
 META_PATH       = Path(os.path.expandvars(os.environ.get(
     "SKILL_META_PATH",
     str(Path.home() / ".cache" / "skill-search" / f"index_meta-{sd.manifest_key()}.json"))))
+# {project scope: mount point of the volume its root was on when last indexed}. A later
+# reindex needs it to tell a deleted project from one whose drive is away
+# (`sd.orphaned_scopes()`). Machine-wide, beside the manifests: every session reads one record.
+PROJECT_VOLUMES_PATH = META_PATH.parent / "project-volumes.json"
 # One file per live MCP server, `<pid>.json`, recording the engine build that process
 # actually runs. NOT keyed per project root — a reader (doctor) asks "which builds are
 # live on this machine", a question no single project's manifest can answer.
@@ -510,6 +514,36 @@ def _write_manifest(indexed: int) -> None:
         "engine": _ENGINE_BUILD,
     }, indent=2))
     os.replace(_tmp, META_PATH)          # atomic within the directory: old or new, never torn
+
+
+def _read_project_volumes() -> dict[str, str]:
+    """The recorded {project scope: mount point}. Absent or unreadable reads as {}: with no
+    record nothing can be proven deleted, so nothing is pruned on it."""
+    try:
+        data = json.loads(PROJECT_VOLUMES_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {s: v for s, v in data.items() if isinstance(s, str) and isinstance(v, str)}
+
+
+def _record_project_volumes(scopes) -> None:
+    """Note which volume holds the root of every project scope among `scopes`, the scopes
+    this build indexed. Merged into the shared record, write-then-`os.replace` like the
+    manifest. Best-effort: a lost entry only means a later run cannot prove that root
+    deleted and keeps its points, so a failure here must never fail an index build."""
+    try:
+        known = _read_project_volumes()
+        merged = {**known, **{s: v for s in scopes if (v := sd.project_volume(s))}}
+        if merged == known:
+            return
+        PROJECT_VOLUMES_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp = PROJECT_VOLUMES_PATH.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(merged, indent=2, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, PROJECT_VOLUMES_PATH)
+    except Exception as e:
+        log.warning("project-volumes record not written: %s", e)
 
 
 def _write_next_skills_sidecar(skills: list[dict]) -> None:
@@ -1236,8 +1270,10 @@ def build_index(force: bool = False) -> dict:
     # project folder that was deleted): invisible to every session, so the visible-scope
     # rule above would keep their points forever.
     prune_scopes = sd.visible_scopes()
-    prune_scopes |= sd.orphaned_scopes({stored[1] for stored in existing.values()} - prune_scopes)
+    prune_scopes |= sd.orphaned_scopes({stored[1] for stored in existing.values()} - prune_scopes,
+                                       _read_project_volumes())
     removed = _prunable(existing, desired, prune_scopes)
+    _record_project_volumes({d[2]["scope"] for d in desired.values()})
 
     # Delete FIRST: it needs no embedder. Placed after the embed loop, one failed embed
     # call (the embedder host unreachable) skipped it, and every skill deleted from disk

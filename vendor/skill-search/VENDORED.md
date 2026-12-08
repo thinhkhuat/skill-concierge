@@ -738,10 +738,15 @@ plugin-level customization layer and these engine patches.
   session's project skills. It also meant a scope nobody can see any more was never pruned: ADR-0031
   assumed "reindex prunes points whose scope is not visible" and `catalogs.py remove` promises it, but
   a removed alias drops out of `visible_scopes()` and its points stayed; so did the points of a
-  deleted project root. `orphaned_scopes(scopes)` names the two cases that are safe to prune from any
-  session: `catalog:<alias>` when the config is readable (or absent) and no longer names the alias,
-  and `<harness>project:<root>` when `os.stat(<root>)` says the path does not exist
-  (`FileNotFoundError`/`NotADirectoryError` only; a permission error keeps the points). `build_index`
+  deleted project root. `orphaned_scopes(scopes, project_volumes)` names the two cases that are safe
+  to prune from any session, each on proof and never on a failure to find something:
+  `catalog:<alias>` when the config can be read and no longer names the alias (an absent, unreadable
+  or malformed config removes nothing), and `<harness>project:<root>` when `<root>` is missing from a
+  volume that is mounted. `build_index` records the mount point of every project root it indexes
+  (`volume_of()`, written by `_record_project_volumes()` to `project-volumes.json` beside the
+  manifests) and hands the record back in on the next run; a missing root counts only while that
+  mount point is a mounted volume, checked before and after the `os.stat`. An unmounted volume, a
+  root with no record and a permission error keep the points (docs/caveats.md §38). `build_index`
   adds those scopes to the set it hands `_prunable`. Harness scopes whose flag is off are deliberately
   NOT orphaned: two sessions with different flags would delete and re-embed each other's points.
   Covered by `tests/test_incremental_reindex.py`. Not upstream: re-apply on re-vendor.

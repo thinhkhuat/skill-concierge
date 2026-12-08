@@ -26,10 +26,13 @@ All notable changes to **skill-concierge**. Format loosely follows
   has always said the alias's points "prune at the next reindex", but the prune rule only deleted
   points in a scope the session can see, and removing the alias makes its scope invisible. The same
   held for a project folder that was deleted (a removed worktree): its points stayed for good.
-  A reindex now also prunes a `catalog:<alias>` scope once the alias is gone from
-  `catalog-roots.json`, and a `…project:<root>` scope once `<root>` no longer exists. An alias the
-  config still names keeps its points while its folder is missing, and so does every alias while the
-  config cannot be read.
+  A reindex now also prunes a `catalog:<alias>` scope once a readable `catalog-roots.json` no longer
+  names the alias, and a `…project:<root>` scope once `<root>` is missing from a volume that is
+  mounted. Both need proof: an alias the config still names keeps its points while its folder is
+  missing, an absent or unreadable config removes nothing, and a project keeps its points while its
+  drive is away, while nobody recorded which volume it was on, or while its folder cannot be looked
+  at. The reindex records each project root's volume in `~/.cache/skill-search/project-volumes.json`
+  ([caveats §38](docs/caveats.md)).
 - **A deleted skill leaves the index even when the embedder is down.** The reindex deleted points only
   after it had embedded every changed one, so a single failed embed call skipped the deletion and the
   skill stayed in search results until a later run succeeded. Deletion now runs first.
