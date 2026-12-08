@@ -315,8 +315,20 @@ class _Store:
         req = urllib.request.Request(self.url + path, data=data, method=method)
         if method != "GET":   # the index owner refuses writes without it (415), body or not
             req.add_header("Content-Type", "application/json")
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return (json.loads(r.read() or b"{}") or {}).get("result")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return (json.loads(r.read() or b"{}") or {}).get("result")
+        except urllib.error.HTTPError as e:
+            # The store says WHY in its body ({"status": {"error": ...}}); the bare status
+            # ("HTTP Error 400: Bad Request") does not. Same exception, same code, so a
+            # caller that branches on the status is unaffected.
+            try:
+                reason = json.loads(e.read() or b"{}")["status"]["error"]
+            except Exception:
+                reason = None
+            if reason:
+                e.msg = f"{e.msg}: {reason}"
+            raise
 
     def _write(self, method: str, path: str, body=None):
         return self._req(method, path, body, timeout=self.WRITE_TIMEOUT)

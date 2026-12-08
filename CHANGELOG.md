@@ -37,6 +37,10 @@ All notable changes to **skill-concierge**. Format loosely follows
   other and its nearest skills came back ranked and scored as if they answered something. A blank
   phrasing is now dropped, and a call with no phrasing left returns an error, as `consult_candidates`
   already did.
+- **A refused store request says why.** The engine raised the bare HTTP status when the index owner
+  refused a request, so a search made after an embedder change and before the rebuild failed with
+  "HTTP Error 400: Bad Request". The error now carries the owner's own reason, for example
+  "Wrong input: Vector dimension error: expected dim: 768, got 384".
 
 ## [0.78.0] - 2026-11-27
 

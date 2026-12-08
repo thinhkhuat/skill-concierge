@@ -760,3 +760,10 @@ plugin-level customization layer and these engine patches.
   Blank phrasings are now dropped from the whole list, and a call left with none returns
   `{"error": …}` without an embed call, matching `consult_candidates`. Covered by
   `tests/test_search_inputs.py`. Not upstream: re-apply on re-vendor.
+
+- **`server.py` `_Store._req` keeps the store's reason on an HTTP error (2026-12-08):** the client
+  let `urllib`'s `HTTPError` through untouched, whose text is the status line only. The store (index
+  owner or Qdrant) explains each refusal in `{"status": {"error": …}}`; `_req` now appends that to
+  the exception's message and re-raises the same exception, so `collection_info`'s 404 branch and
+  every other caller see the same type and code. Covered by `tests/test_store_errors.py`. Not
+  upstream: re-apply on re-vendor.
