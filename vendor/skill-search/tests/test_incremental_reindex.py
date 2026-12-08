@@ -24,6 +24,18 @@ def _skill(name, scope="personal", path=None, desc=DESC, body="Body text."):
             "path": path or f"/skills/{name}/SKILL.md"}
 
 
+REAL_VOLUME_IDENTITY = sd.volume_identity
+
+
+@pytest.fixture(autouse=True)
+def every_volume_has_an_identity(monkeypatch):
+    """Some filesystems give a volume no identity (FAT, a container's overlay), and the
+    engine then rightly prunes nothing there. These tests are about what happens when an
+    identity exists, so the volume the temp folder sits on always has one."""
+    monkeypatch.setattr(sd, "volume_identity",
+                        lambda mount: REAL_VOLUME_IDENTITY(mount) or "the-test-volume")
+
+
 @pytest.fixture
 def volumes_file(tmp_path):
     """Where this test's index keeps the volume of each project root it has indexed."""
@@ -183,7 +195,7 @@ def test_a_project_root_this_process_may_not_read_is_not_called_orphaned(tmp_pat
     try:
         if os.access(locked, os.X_OK):
             pytest.skip("this user can traverse a mode-000 directory (root)")
-        assert sd.orphaned_scopes({scope}, {scope: sd.volume_of(tmp_path)}) == set()
+        assert sd.orphaned_scopes({scope}, {scope: sd.volume_record(tmp_path)}) == set()
     finally:
         locked.chmod(0o700)
 
@@ -192,7 +204,7 @@ def test_machine_wide_scopes_are_never_orphaned(tmp_path):
     """Only a removed catalog alias and a deleted project root qualify. A harness scope
     whose flag is off in THIS session may be on in another one."""
     gone = tmp_path / "gone"
-    volume = sd.volume_of(tmp_path)        # every scope gets the same proof: only the kind decides
+    volume = sd.volume_record(tmp_path)    # every scope gets the same proof: only the kind decides
     scopes = {"personal", "plugin", "codex-plugin", "omp-managed",
               "claude-synced", None, f"zcode-project:{gone}"}
     assert sd.orphaned_scopes(scopes, {scope: volume for scope in scopes if scope}) \
@@ -203,22 +215,33 @@ def test_machine_wide_scopes_are_never_orphaned(tmp_path):
 
 @pytest.fixture
 def volume(tmp_path, monkeypatch):
-    """A folder the OS reports as a mounted volume, until the test ejects it."""
+    """A folder the OS reports as a mounted volume, until the test ejects the disk in it."""
     mount = Path(os.path.realpath(tmp_path)) / "Volumes" / "ext"
     mount.mkdir(parents=True)
-    state = {"mounted": True}
-    real_ismount = os.path.ismount
+    state = {"disk": "disk-A"}             # the disk mounted there now; None while ejected
+    real_ismount, real_identity = os.path.ismount, sd.volume_identity
+
+    def here(path):
+        return os.fspath(path) == str(mount)
+
     monkeypatch.setattr(os.path, "ismount", lambda p: (
-        state["mounted"] and os.fspath(p) == str(mount)) or real_ismount(p))
+        here(p) and state["disk"] is not None) or real_ismount(p))
+    monkeypatch.setattr(sd, "volume_identity", lambda m: (
+        state["disk"] if here(m) else real_identity(m)))
 
     def eject(leave_stub=False):
-        """Take the volume away. Some systems keep an empty folder where it was mounted."""
-        state["mounted"] = False
+        """Take the disk away. Some systems keep an empty folder where it was mounted."""
+        state["disk"] = None
         shutil.rmtree(mount)
         if leave_stub:
             mount.mkdir()
 
-    return SimpleNamespace(path=mount, eject=eject)
+    def insert(disk):
+        """Mount `disk` at the same mount point. It comes up without the project folder."""
+        mount.mkdir(exist_ok=True)
+        state["disk"] = disk
+
+    return SimpleNamespace(path=mount, eject=eject, insert=insert)
 
 
 def _index_then_work_elsewhere(index, scope):
@@ -254,6 +277,50 @@ def test_points_of_a_project_deleted_from_a_mounted_volume_are_pruned(index, vol
     server.build_index()
 
     assert _names() == {"stays"}
+
+
+def test_points_of_a_project_are_kept_when_another_disk_takes_its_mount_point(index, volume):
+    """Two drives with the same name, a re-created disk image, a share remounted to another
+    export: something is mounted where the project's drive was, and the project is not on
+    it. The project's own drive is only away."""
+    root = volume.path / "project" / ".claude" / "skills"
+    root.mkdir(parents=True)
+    _index_then_work_elsewhere(index, f"project:{root}")
+
+    volume.eject()
+    volume.insert("disk-B")
+    server.build_index()
+
+    assert _names() == {"proj-skill", "stays"}
+
+
+def test_points_of_a_project_gone_from_its_own_remounted_disk_are_pruned(index, volume):
+    """The same drive, ejected and plugged back in, without the project folder. A remount
+    must not look like another disk, or nothing on a removable drive would ever be pruned."""
+    root = volume.path / "project" / ".claude" / "skills"
+    root.mkdir(parents=True)
+    _index_then_work_elsewhere(index, f"project:{root}")
+
+    volume.eject()
+    volume.insert("disk-A")
+    server.build_index()
+
+    assert _names() == {"stays"}
+
+
+def test_a_record_that_names_no_volume_identity_keeps_the_points(index, tmp_path, volumes_file):
+    """A record written before identities were kept says where a volume was mounted, not
+    which volume it was. That cannot rule out another disk, so it proves nothing."""
+    root = tmp_path / "worktree" / ".claude" / "skills"
+    root.mkdir(parents=True)
+    scope = f"project:{root}"
+    _index_then_work_elsewhere(index, scope)
+
+    volumes_file.write_text(json.dumps({scope: sd.volume_of(root)}))
+    shutil.rmtree(tmp_path / "worktree")
+    server.build_index()
+
+    assert _names() == {"proj-skill", "stays"}
 
 
 def test_points_of_a_project_whose_volume_was_never_recorded_are_kept(index):
@@ -298,18 +365,13 @@ def test_a_root_behind_a_permission_error_is_not_called_orphaned(tmp_path, monke
 
     monkeypatch.setattr(os, "stat", denied)
 
-    assert sd.orphaned_scopes({scope}, {scope: sd.volume_of(tmp_path)}) == set()
+    assert sd.orphaned_scopes({scope}, {scope: sd.volume_record(tmp_path)}) == set()
     assert asked, "the root was never looked at, so the permission error decided nothing"
 
 
-@pytest.mark.parametrize("mounted_before_the_look", [True, False])
-def test_a_volume_that_changes_while_the_root_is_looked_at_proves_nothing(
-        tmp_path, monkeypatch, mounted_before_the_look):
-    """A drive ejected mid-check answers "mounted" first and "no such folder" a moment
-    later. A drive still mounting at login answers "no such folder" first and "mounted" a
-    moment later. In both orders each answer is true and together they prove nothing."""
-    root = tmp_path / "project" / ".claude" / "skills"      # never created: truly missing
-    scope = f"project:{root}"
+def _missing_root_that_reports_each_look(tmp_path, monkeypatch):
+    """A project scope whose root was never created, and the list its `os.stat` looks land in."""
+    root = tmp_path / "project" / ".claude" / "skills"
     looked, real_stat = [], os.stat
 
     def stat(path, *args, **kwargs):
@@ -318,16 +380,108 @@ def test_a_volume_that_changes_while_the_root_is_looked_at_proves_nothing(
         return real_stat(path, *args, **kwargs)
 
     monkeypatch.setattr(os, "stat", stat)
+    return f"project:{root}", looked
+
+
+@pytest.mark.parametrize("mounted_before_the_look", [True, False])
+def test_a_volume_that_changes_while_the_root_is_looked_at_proves_nothing(
+        tmp_path, monkeypatch, mounted_before_the_look):
+    """A drive ejected mid-check answers "mounted" first and "no such folder" a moment
+    later. A drive still mounting at login answers "no such folder" first and "mounted" a
+    moment later. In both orders each answer is true and together they prove nothing."""
+    scope, looked = _missing_root_that_reports_each_look(tmp_path, monkeypatch)
+    record = sd.volume_record(tmp_path)
     monkeypatch.setattr(os.path, "ismount", lambda p: bool(looked) != mounted_before_the_look)
 
-    assert sd.orphaned_scopes({scope}, {scope: str(tmp_path)}) == set()
+    assert sd.orphaned_scopes({scope}, {scope: record}) == set()
+
+
+@pytest.mark.parametrize("own_disk_before_the_look", [True, False])
+def test_a_disk_swapped_while_the_root_is_looked_at_proves_nothing(
+        tmp_path, monkeypatch, own_disk_before_the_look):
+    """Something is mounted there the whole time, but it is the project's own disk only
+    before the look or only after it. The look may have landed on the other one."""
+    scope, looked = _missing_root_that_reports_each_look(tmp_path, monkeypatch)
+    record = sd.volume_record(tmp_path)
+    monkeypatch.setattr(sd, "volume_identity", lambda mount: (
+        record["id"] if bool(looked) != own_disk_before_the_look else "another-disk"))
+
+    assert sd.orphaned_scopes({scope}, {scope: record}) == set()
 
 
 def test_a_root_missing_from_a_volume_that_stays_mounted_is_orphaned(tmp_path):
     """The positive control for the tests above: same missing root, a volume that is there."""
     scope = f"project:{tmp_path / 'project' / '.claude' / 'skills'}"
 
-    assert sd.orphaned_scopes({scope}, {scope: sd.volume_of(tmp_path)}) == {scope}
+    assert sd.orphaned_scopes({scope}, {scope: sd.volume_record(tmp_path)}) == {scope}
+
+
+def _a_volume_root(monkeypatch, folder, total, **stat_fields):
+    """Make `os.stat` and `shutil.disk_usage` describe `folder` as a volume root like this."""
+    folder.mkdir()
+    earlier_stat, earlier_usage = os.stat, shutil.disk_usage
+    monkeypatch.setattr(os, "stat", lambda path, *args, **kwargs: (
+        SimpleNamespace(**stat_fields) if os.fspath(path) == str(folder)
+        else earlier_stat(path, *args, **kwargs)))
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: (
+        SimpleNamespace(total=total) if os.fspath(path) == str(folder) else earlier_usage(path)))
+    return folder
+
+
+def test_a_volume_identity_follows_the_disk_and_not_the_device_number(tmp_path, monkeypatch):
+    """Measured on macOS with two disk images mounted in turn at one mount point: both got
+    the same device number, and each kept its own creation time across a remount."""
+    disk = _a_volume_root(monkeypatch, tmp_path / "a", 40, st_dev=7, st_birthtime=1000.5)
+    another = _a_volume_root(monkeypatch, tmp_path / "b", 40, st_dev=7, st_birthtime=2000.5)
+    same_second = _a_volume_root(monkeypatch, tmp_path / "c", 80, st_dev=7, st_birthtime=1000.5)
+
+    identities = [REAL_VOLUME_IDENTITY(v) for v in (disk, another, same_second)]
+
+    assert all(identities) and len(set(identities)) == 3      # one device number, three disks
+    assert REAL_VOLUME_IDENTITY(disk) == identities[0]        # asked again: the same answer
+
+
+def test_a_volume_with_no_creation_time_is_identified_by_its_filesystem_uuid(tmp_path, monkeypatch):
+    """Linux reports no creation time. udev links each filesystem's UUID to its device node,
+    and the device a mount point sits on is known, so the UUID stands in."""
+    mount = _a_volume_root(monkeypatch, tmp_path / "mount", 40, st_dev=2049)
+    links = tmp_path / "by-uuid"
+    links.mkdir()
+    monkeypatch.setattr(sd, "_UUID_LINKS", str(links))
+    for uuid, device in (("0000-OTHER", 2050), ("1234-ABCD", 2049)):
+        (links / uuid).write_text("")
+        earlier_stat = os.stat
+        monkeypatch.setattr(os, "stat", lambda path, *a, _link=str(links / uuid), _dev=device,
+                            _earlier=earlier_stat, **k: (
+            SimpleNamespace(st_rdev=_dev) if os.fspath(path) == _link else _earlier(path, *a, **k)))
+
+    assert REAL_VOLUME_IDENTITY(mount) == "uuid:1234-ABCD"
+
+
+@pytest.mark.parametrize("stat_fields", [
+    {"st_dev": 7, "st_birthtime": 0.0},     # FAT and exFAT on macOS: no creation time (measured)
+    {"st_dev": 7},                          # Linux with no UUID link for the device (a container)
+])
+def test_a_volume_that_reports_nothing_to_tell_it_by_has_no_identity(tmp_path, monkeypatch, stat_fields):
+    """The device number alone must never stand in: the next disk mounted gets the same one."""
+    mount = _a_volume_root(monkeypatch, tmp_path / "mount", 40, **stat_fields)
+    monkeypatch.setattr(sd, "_UUID_LINKS", str(tmp_path / "no-such-links"))
+
+    assert REAL_VOLUME_IDENTITY(mount) is None
+
+
+def test_points_of_a_project_on_a_volume_with_no_identity_are_kept(index, tmp_path, monkeypatch):
+    """With nothing to tell a volume by, nobody can say the disk mounted there today is the
+    one the project was on. No record is written, and no record means no pruning."""
+    monkeypatch.setattr(sd, "volume_identity", lambda mount: None)
+    root = tmp_path / "worktree" / ".claude" / "skills"
+    root.mkdir(parents=True)
+    _index_then_work_elsewhere(index, f"project:{root}")
+
+    shutil.rmtree(tmp_path / "worktree")
+    server.build_index()
+
+    assert _names() == {"proj-skill", "stays"}
 
 
 def test_a_missing_catalog_config_keeps_every_catalog_point(index, tmp_path, monkeypatch):

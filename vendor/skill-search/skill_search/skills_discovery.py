@@ -22,6 +22,7 @@ import glob
 import fnmatch
 import hashlib
 import logging
+import shutil
 import statistics
 import textwrap
 from pathlib import Path
@@ -1251,10 +1252,53 @@ def volume_of(path) -> str | None:
     return p
 
 
-def project_volume(scope) -> str | None:
-    """`volume_of()` the root a project scope names; None for any other scope or a missing root."""
+# Where udev links each filesystem's UUID to its device node (Linux).
+_UUID_LINKS = "/dev/disk/by-uuid"
+
+
+def volume_identity(mount) -> str | None:
+    """What tells the filesystem mounted at `mount` from any other disk mounted there later,
+    and stays the same when that disk is remounted. Where the OS reports when the volume's
+    root folder was created (macOS, BSD, Windows): that time plus the volume's size. Else
+    the filesystem UUID that udev links to the device (Linux). None when neither exists
+    (FAT and exFAT report no creation time; a container has no UUID links): no identity, so
+    no record and no pruning there. The device number is no identity: it goes to whichever
+    disk is mounted next (measured on macOS: two disk images in turn at one mount point,
+    one `st_dev`)."""
+    try:
+        st = os.stat(mount)
+        born = getattr(st, "st_birthtime", None)
+        if born:
+            return f"born:{born!r}:{shutil.disk_usage(mount).total}"
+        for link in glob.glob(os.path.join(_UUID_LINKS, "*")):
+            if os.stat(link).st_rdev == st.st_dev:
+                return f"uuid:{os.path.basename(link)}"
+    except OSError:
+        pass
+    return None
+
+
+def volume_record(path) -> dict | None:
+    """{"mount": mount point, "id": `volume_identity()`} of the volume that holds `path`
+    right now; None when `path` does not resolve or its volume has no identity."""
+    mount = volume_of(path)
+    ident = volume_identity(mount) if mount else None
+    return {"mount": mount, "id": ident} if ident else None
+
+
+def project_volume(scope) -> dict | None:
+    """`volume_record()` of the root a project scope names; None for any other scope."""
     root = _project_scope_root(scope)
-    return volume_of(root) if root else None
+    return volume_record(root) if root else None
+
+
+def _recorded_volume_is_mounted(record) -> bool:
+    """True while the very volume a `volume_record()` names is mounted where it was. A
+    record with no identity (written before identities were kept) never is."""
+    if not isinstance(record, dict) or not record.get("mount") or not record.get("id"):
+        return False
+    return (os.path.ismount(record["mount"])
+            and volume_identity(record["mount"]) == record["id"])
 
 
 def _definitely_missing(path) -> bool:
@@ -1277,11 +1321,12 @@ def orphaned_scopes(scopes, project_volumes: dict) -> set[str]:
         the config still names is NOT orphaned even while its folder is missing, and no alias
         is while the config is absent, unreadable or malformed: a moved clone, a half-edited
         file or a config on a drive that is away must not cost a re-embed of the catalogue.
-      * `<harness>project:<root>` once `<root>` is missing from a volume that is mounted.
-        `project_volumes` is {scope: mount point} as recorded while each root was indexed. A
-        missing root proves a deletion only while that mount point is a mounted volume: an
-        ejected drive takes the root with it too. A scope with no record, a volume that is
-        away, and a root this process may not look at all stay.
+      * `<harness>project:<root>` once `<root>` is missing from its own volume, mounted.
+        `project_volumes` is {scope: `volume_record()`} as taken while each root was indexed.
+        A missing root proves a deletion only while that same volume is mounted at that
+        mount point: an ejected drive takes the root with it, and another disk mounted in
+        its place never had it. A scope with no record or no volume identity, a volume that
+        is away or replaced, and a root this process may not look at all stay.
 
     Every other scope is machine-wide and stays out: a harness flag set differently in two
     sessions would otherwise make them delete and re-embed each other's points in turn."""
@@ -1293,11 +1338,12 @@ def orphaned_scopes(scopes, project_volumes: dict) -> set[str]:
             if aliases is not None and rest not in aliases:
                 out.add(scope)
             continue
-        root, volume = _project_scope_root(scope), project_volumes.get(scope)
-        # Prune rule: absence counts only on a mounted volume. The volume is asked before AND
-        # after the look, so one that mounts or ejects mid-check cannot turn into a deletion.
-        if (root and volume and os.path.ismount(volume) and _definitely_missing(root)
-                and os.path.ismount(volume)):
+        root, record = _project_scope_root(scope), project_volumes.get(scope)
+        # Prune rule: absence counts only on the root's own volume, mounted. The volume is
+        # asked before AND after the look, so one that mounts, ejects or is swapped
+        # mid-check cannot turn into a deletion.
+        if (root and _recorded_volume_is_mounted(record) and _definitely_missing(root)
+                and _recorded_volume_is_mounted(record)):
             out.add(scope)
     return out
 

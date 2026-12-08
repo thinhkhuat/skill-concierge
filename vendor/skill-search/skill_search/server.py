@@ -238,9 +238,10 @@ _LLM_TRIG_PATH = os.path.expandvars(os.environ.get(
 META_PATH       = Path(os.path.expandvars(os.environ.get(
     "SKILL_META_PATH",
     str(Path.home() / ".cache" / "skill-search" / f"index_meta-{sd.manifest_key()}.json"))))
-# {project scope: mount point of the volume its root was on when last indexed}. A later
-# reindex needs it to tell a deleted project from one whose drive is away
-# (`sd.orphaned_scopes()`). Machine-wide, beside the manifests: every session reads one record.
+# {project scope: {"mount", "id"}}: where the volume under each project root was mounted
+# when last indexed, and which volume it was. A later reindex needs both to tell a deleted
+# project from one whose drive is away or replaced by another disk (`sd.orphaned_scopes()`).
+# Machine-wide, beside the manifests: every session reads one record.
 PROJECT_VOLUMES_PATH = META_PATH.parent / "project-volumes.json"
 # One file per live MCP server, `<pid>.json`, recording the engine build that process
 # actually runs. NOT keyed per project root — a reader (doctor) asks "which builds are
@@ -516,21 +517,23 @@ def _write_manifest(indexed: int) -> None:
     os.replace(_tmp, META_PATH)          # atomic within the directory: old or new, never torn
 
 
-def _read_project_volumes() -> dict[str, str]:
-    """The recorded {project scope: mount point}. Absent or unreadable reads as {}: with no
-    record nothing can be proven deleted, so nothing is pruned on it."""
+def _read_project_volumes() -> dict[str, dict]:
+    """The recorded {project scope: volume record}. Absent or unreadable reads as {}, and an
+    entry that is not a record (the mount-point-only form of an earlier build) is left out:
+    with no record nothing can be proven deleted, so nothing is pruned on it."""
     try:
         data = json.loads(PROJECT_VOLUMES_PATH.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     if not isinstance(data, dict):
         return {}
-    return {s: v for s, v in data.items() if isinstance(s, str) and isinstance(v, str)}
+    return {s: v for s, v in data.items() if isinstance(s, str) and isinstance(v, dict)}
 
 
 def _record_project_volumes(scopes) -> None:
     """Note which volume holds the root of every project scope among `scopes`, the scopes
-    this build indexed. Merged into the shared record, write-then-`os.replace` like the
+    this build indexed: its mount point and its identity (`sd.volume_record()`). Merged
+    into the shared record, write-then-`os.replace` like the
     manifest. Best-effort: a lost entry only means a later run cannot prove that root
     deleted and keeps its points, so a failure here must never fail an index build."""
     try:

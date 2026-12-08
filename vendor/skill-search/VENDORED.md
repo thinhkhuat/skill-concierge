@@ -742,11 +742,16 @@ plugin-level customization layer and these engine patches.
   to prune from any session, each on proof and never on a failure to find something:
   `catalog:<alias>` when the config can be read and no longer names the alias (an absent, unreadable
   or malformed config removes nothing), and `<harness>project:<root>` when `<root>` is missing from a
-  volume that is mounted. `build_index` records the mount point of every project root it indexes
-  (`volume_of()`, written by `_record_project_volumes()` to `project-volumes.json` beside the
-  manifests) and hands the record back in on the next run; a missing root counts only while that
-  mount point is a mounted volume, checked before and after the `os.stat`. An unmounted volume, a
-  root with no record and a permission error keep the points (docs/caveats.md §38). `build_index`
+  its own volume, mounted. `build_index` records, for every project root it indexes, the mount point
+  of its volume and the volume's identity (`volume_record()`: `volume_of()` + `volume_identity()`,
+  written by `_record_project_volumes()` to `project-volumes.json` beside the manifests) and hands
+  the record back in on the next run; a missing root counts only while a volume with that identity
+  is mounted at that mount point, checked before and after the `os.stat`. The identity is the
+  creation time of the volume's root plus its size, or the filesystem UUID from `/dev/disk/by-uuid`
+  where no creation time is reported; never `st_dev`, which the next disk mounted reuses. An
+  unmounted volume, another disk at the same mount point, a volume with no identity, a root with no
+  record (or a mount-point-only record) and a permission error keep the points
+  (docs/caveats.md §38). `build_index`
   adds those scopes to the set it hands `_prunable`. Harness scopes whose flag is off are deliberately
   NOT orphaned: two sessions with different flags would delete and re-embed each other's points.
   Covered by `tests/test_incremental_reindex.py`. Not upstream: re-apply on re-vendor.

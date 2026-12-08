@@ -918,19 +918,30 @@ and, for a catalog, a re-embed of tens of thousands of points.
 
 **The rule** (`skills_discovery.orphaned_scopes()`):
 
-- **A project scope** (`project:<root>`, `codex-project:<root>`, …) is pruned only when `<root>` is missing **and** the
-  volume that held it is mounted. Each reindex records the mount point of every project root it indexes in
-  `~/.cache/skill-search/project-volumes.json` (beside the manifests, so `SKILL_META_PATH` moves both). A missing root
-  counts as deleted only while that recorded mount point is a mounted volume, checked before and after the look. A
-  volume that is away, a mount point left behind as an empty folder, a permission error, an I/O error and a root with
-  no record all keep the points.
+- **A project scope** (`project:<root>`, `codex-project:<root>`, …) is pruned only when `<root>` is missing **and** its
+  own volume is mounted where it was. Each reindex records, for every project root it indexes, the mount point of its
+  volume and that volume's identity, in `~/.cache/skill-search/project-volumes.json` (beside the manifests, so
+  `SKILL_META_PATH` moves both). A missing root counts as deleted only while a volume with the recorded identity is
+  mounted at the recorded mount point, checked before and after the look. A volume that is away, a mount point left
+  behind as an empty folder, another disk mounted in its place, a permission error, an I/O error and a root with no
+  record all keep the points.
+- **A volume's identity** (`skills_discovery.volume_identity()`) is the creation time of the volume's root folder plus
+  the volume's size where the OS reports a creation time (macOS, BSD, Windows), and otherwise the filesystem UUID that
+  udev links under `/dev/disk/by-uuid` to the device (Linux). Both stay the same when the disk is remounted and differ
+  between disks. The device number (`st_dev`) is not used: it goes to whichever disk is mounted next. Measured
+  2026-12-08: two disk images mounted in turn at one mount point on macOS both got `st_dev` 16777241 and kept their own
+  creation times; two Linux servers both report `st_dev` 2049 for `/` with different UUIDs.
 - **A catalog scope** (`catalog:<alias>`) is pruned only when `catalog-roots.json` can be read and no longer names the
   alias. An absent, unreadable or malformed file removes nothing. This narrows one line of
   [ADR-0031](adr/0031-external-catalog-roots.md): removing a root still prunes it, removing the whole file does not.
 
-**Limits, stated plainly.** Points indexed before the record existed have no entry, so a project deleted before this
-rule shipped is never pruned by a reindex; neither is one whose record was lost with the cache. The record names a
-mount point, not a disk: a different disk mounted at the same mount point is taken for the original.
+**Limits, stated plainly.** A reindex never prunes a project in three cases, and each one errs towards keeping points.
+The points were indexed before the record existed, or the record was lost with the cache, or it is an older record
+that names a mount point with no identity. The volume has no identity: FAT and exFAT report no creation time on macOS
+(measured: `st_birthtime` 0.0), and a Linux container has no UUID links. The volume's identity changed: its filesystem
+was re-created or resized. In the other direction one case is left: two different disks whose root folders report the
+same creation time and the same size are taken for one disk. A byte-for-byte clone is the usual way to get that, and a
+clone still holds the project folder.
 
 **Do:** to drop every catalog, leave `{}` in `catalog-roots.json` (`catalogs.py remove` does this for the last alias);
 do not delete the file. To drop the points of a project that predates the record, run a full rebuild (`--rebuild`,

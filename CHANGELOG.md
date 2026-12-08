@@ -30,9 +30,10 @@ All notable changes to **skill-concierge**. Format loosely follows
   names the alias, and a `…project:<root>` scope once `<root>` is missing from a volume that is
   mounted. Both need proof: an alias the config still names keeps its points while its folder is
   missing, an absent or unreadable config removes nothing, and a project keeps its points while its
-  drive is away, while nobody recorded which volume it was on, or while its folder cannot be looked
-  at. The reindex records each project root's volume in `~/.cache/skill-search/project-volumes.json`
-  ([caveats §38](docs/caveats.md)).
+  drive is away, while another disk is mounted in its place, while nobody recorded which volume it
+  was on, or while its folder cannot be looked at. The reindex records each project root's volume,
+  its mount point and an identity that survives a remount, in
+  `~/.cache/skill-search/project-volumes.json` ([caveats §38](docs/caveats.md)).
 - **A deleted skill leaves the index even when the embedder is down.** The reindex deleted points only
   after it had embedded every changed one, so a single failed embed call skipped the deletion and the
   skill stayed in search results until a later run succeeded. Deletion now runs first.
