@@ -131,8 +131,9 @@ points took 0.80 s and 1.11 s with the new code, against 0.59 s and 0.76 s befor
 - **Corrected the same day, after a blind review.** "A root that does not exist" was too weak a
   test: a project on an ejected drive, and every catalog when `catalog-roots.json` is absent, also
   matched it and would have been pruned. The rule now needs proof. A project scope is pruned only
-  when its root is missing from a volume that is mounted, using a mount point recorded at index
-  time; an absent config removes no catalog. The rule is in `docs/caveats.md` §38.
+  when its root is missing from its own volume, mounted where it was; the mount point and an
+  identity of the volume (root creation time plus size, or the filesystem UUID) are recorded at
+  index time. An absent config removes no catalog. The rule is in `docs/caveats.md` §38.
 
 ```
 E  AssertionError: assert {'gone:demo', 'stays'} == {'stays'}
