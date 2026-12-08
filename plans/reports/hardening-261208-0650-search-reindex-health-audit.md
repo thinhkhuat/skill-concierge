@@ -128,6 +128,11 @@ points took 0.80 s and 1.11 s with the new code, against 0.59 s and 0.76 s befor
   `::test_points_of_a_deleted_project_are_pruned_and_of_a_live_one_are_not`,
   `::test_a_project_root_this_process_may_not_read_is_not_called_orphaned`,
   `::test_machine_wide_scopes_are_never_orphaned`.
+- **Corrected the same day, after a blind review.** "A root that does not exist" was too weak a
+  test: a project on an ejected drive, and every catalog when `catalog-roots.json` is absent, also
+  matched it and would have been pruned. The rule now needs proof. A project scope is pruned only
+  when its root is missing from a volume that is mounted, using a mount point recorded at index
+  time; an absent config removes no catalog. The rule is in `docs/caveats.md` §38.
 
 ```
 E  AssertionError: assert {'gone:demo', 'stays'} == {'stays'}
@@ -250,6 +255,12 @@ would delete: 119 {'project:~/in-PROD/MY-WORKBENCH/Hotel-Management-System/cupid
 
 So the first reindex re-embeds 376 extra points once and removes 119 points of one project that
 no longer exists. There is no mass re-embed.
+
+**Corrected the same day.** Under the proof rule above, those 119 points stay: they were indexed
+before any volume was recorded, so a reindex cannot tell that project's deletion from an absent
+drive. A second write-free dry run at 12:21, after the owner removed the `antigravity` alias from
+`catalog-roots.json`, gave `deleted: 31838`, all of them `catalog:antigravity`, and `embedded: 382`;
+the live count was 45,559 before and after.
 
 ## Installed copy against the repo
 
