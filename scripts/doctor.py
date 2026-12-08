@@ -984,7 +984,10 @@ def check_engine_health():
         rep = None
     if not isinstance(rep, dict):
         return {"id": "health", "label": "Retrieval health", "status": FAIL,
-                    "detail": (r.stderr.strip() or "could not parse --health output")[:200], "fix": "reindex"}
+                    # The LAST stderr line: a traceback names its cause there, and the
+                    # front of one is only the header and a file path.
+                    "detail": (_last_line(r.stderr) or "could not parse --health output")[:200],
+                    "fix": "reindex"}
     issues = rep.get("issues") or []
     idx = rep.get("qdrant", {}).get("indexed", "?")
     if rep.get("status") == "ok" and not issues:

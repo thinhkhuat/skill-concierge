@@ -12,6 +12,9 @@ All notable changes to **skill-concierge**. Format loosely follows
   a live embed, raised when the embedder was down, and raised again inside its own error handler. The
   command printed a traceback and no report. It now returns `degraded`, names the embedder, and sets
   `embedder_provenance.current` to `null` with the error beside it.
+- **Doctor names the exception when `--health` crashes.** The "Retrieval health" row showed the first
+  200 characters of the engine's stderr, which for a traceback is the header and a file path. It now
+  shows the last line, where Python puts the cause.
 
 ## [0.78.0] - 2026-11-27
 
