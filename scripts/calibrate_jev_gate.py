@@ -160,7 +160,8 @@ def tier_for(enf, a):
     if a.endpoint == "cc":
         return {"ep": "cc", "model": a.model, "url": enf.JEV_CC_URL, "timeout": enf.JEV_CC_TIMEOUT_S,
                 "span": enf.JEV_CC_TIMEOUT_S}
-    return {"ep": "ts", "model": a.model, "url": enf.JEV_URL, "timeout": enf.JEV_TIMEOUT_S}
+    ts_model = enf.JEV_DIRECT_TS_MODEL if (not a.model or a.model == "auto") else a.model
+    return {"ep": "ts", "model": ts_model, "url": enf.JEV_URL, "timeout": enf.JEV_TIMEOUT_S}
 
 
 def resolved_model(enf, a):

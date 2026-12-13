@@ -68,8 +68,9 @@ def _calls(mod, monkeypatch, behaviour):
 
 def test_unset_bench_is_typesafe_alone(tmp_path, monkeypatch):
     mod = _load(tmp_path, monkeypatch)
-    assert [(t["ep"], t["model"], t["timeout"]) for t in mod._jev_bench()] == [("ts", mod.JEV_MODEL, 1.5)]
+    assert [(t["ep"], t["model"], t["timeout"]) for t in mod._jev_bench()] == [("ts", mod.JEV_DIRECT_TS_MODEL, 1.5)]
     assert mod.JEV_MODEL == "auto"
+    assert mod.JEV_DIRECT_TS_MODEL == "jev-1.14.0"
 
 
 def test_bench_parses_tiers_in_order(tmp_path, monkeypatch):
@@ -364,3 +365,42 @@ def test_command_code_is_cut_off_by_the_clock_not_by_its_socket(tmp_path, monkey
     assert real_time.time() - t0 < 1.0
     assert out["result"][0] == "offer" and out["event"]["model"] == "jev-1.13.0"
     assert out["event"]["fell"] == [["typesafe/jev", "TimeoutError"]]
+
+
+def test_offline_jevd_with_auto_model_sends_direct_ts_model_never_auto(tmp_path, monkeypatch):
+    for extra_env in ({}, {"ENFORCER_JEV_MODEL": "auto"}, {"JEVD_URL": "http://127.0.0.1:1"}):
+        mod = _load(tmp_path, monkeypatch, TYPESAFE_API_KEY="ts-key", **extra_env)
+        monkeypatch.setattr(mod, "JEV_RELAY_URL", None)
+        sent = []
+        monkeypatch.setattr(mod, "_post_json", lambda u, b, t, h=None: sent.append((u, b)) or
+                            {"answers": {"ok": 1}, "model": mod.JEV_DIRECT_TS_MODEL})
+        tiers = mod._jev_bench()
+        assert [(t["ep"], t["model"]) for t in tiers] == [("ts", mod.JEV_DIRECT_TS_MODEL)]
+        mod._jev_call({}, {"ok": {"type": "noul"}}, tiers[0], "ts-key", 1.0)
+        assert sent[-1][1]["model"] == "jev-1.14.0"
+        assert sent[-1][1]["model"] != "auto"
+
+    mod_bench_auto = _load(tmp_path, monkeypatch, ENFORCER_JEV_BENCH="ts:auto", TYPESAFE_API_KEY="ts-key")
+    assert [(t["ep"], t["model"]) for t in mod_bench_auto._jev_bench()] == [("ts", "jev-1.14.0")]
+
+    monkeypatch.delenv("ENFORCER_JEV_BENCH", raising=False)
+    monkeypatch.delenv("JEVD_URL", raising=False)
+    mod_pinned = _load(tmp_path, monkeypatch, ENFORCER_JEV_MODEL="jev-1.13.0", TYPESAFE_API_KEY="ts-key")
+    assert [(t["ep"], t["model"]) for t in mod_pinned._jev_bench()] == [("ts", "jev-1.13.0")]
+
+
+def test_calibrator_offline_ts_fallback_resolves_auto_to_direct_ts_model(tmp_path, monkeypatch):
+    import importlib.util as _iu
+    import types as _types
+    cal_path = ROOT / "scripts" / "calibrate_jev_gate.py"
+    spec = _iu.spec_from_file_location("calibrate_jev_gate_p1_test", cal_path)
+    cal = _iu.module_from_spec(spec)
+    spec.loader.exec_module(cal)
+
+    mod = _load(tmp_path, monkeypatch)
+    t1 = cal.tier_for(mod, _types.SimpleNamespace(model="auto", endpoint="ts"))
+    assert (t1["ep"], t1["model"]) == ("ts", "jev-1.14.0")
+
+    monkeypatch.setenv("ENFORCER_JEV_BENCH", "")
+    t2 = cal.tier_for(mod, _types.SimpleNamespace(model="auto", endpoint="ts"))
+    assert (t2["ep"], t2["model"]) == ("ts", "jev-1.14.0")

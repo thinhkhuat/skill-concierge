@@ -129,7 +129,7 @@ def test_router_event_records_the_model_and_its_tunable_settings(tmp_path, monke
     mod = _load(tmp_path, ENFORCER_JEV_FITS_FLOOR="0.25", ENFORCER_JEV_TIMEOUT="2.0")
     _, _, _, rows = _run(mod, monkeypatch, rerank=CONFIDENT)
     ev = rows[-1]["jev"]
-    assert (ev["model"], ev["floor"], ev["to"]) == (mod.JEV_MODEL, 0.25, 2.0)
+    assert (ev["model"], ev["floor"], ev["to"]) == (mod.JEV_DIRECT_TS_MODEL, 0.25, 2.0)
 
 
 def test_offer_is_capped_and_in_choice_order(tmp_path, monkeypatch):
@@ -199,7 +199,7 @@ def test_malformed_rerank_answer_keeps_the_wide_menu(tmp_path, monkeypatch):
         _, _, _embed, rows = _run(mod, monkeypatch, rerank=bad)
         jev = rows[-1]["jev"]
         assert rows[-1]["band"] == "offer" and jev["stage"] == "wide"
-        assert jev["fell"] == [[mod.JEV_MODEL, "ValueError"]] and "err" not in jev
+        assert jev["fell"] == [[mod.JEV_DIRECT_TS_MODEL, "ValueError"]] and "err" not in jev
 
 
 def test_blown_budget_is_abandoned(tmp_path, monkeypatch):

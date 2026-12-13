@@ -1564,6 +1564,7 @@ JEV_RELAY_URL = (f"http://{EMBED_HOST}:{EMBED_PORT}/jev"
                  if EMBED_HOST in ("127.0.0.1", "localhost", "::1")
                  and (urllib.parse.urlsplit(JEV_URL).hostname or "").lower() == "api.typesafe.ai" else None)
 JEV_MODEL = os.environ.get("ENFORCER_JEV_MODEL", "auto")   # "auto" follows jevd's ladder; explicit env pin still holds
+JEV_DIRECT_TS_MODEL = "jev-1.14.0"
 JEV_TIMEOUT_S = float(os.environ.get("ENFORCER_JEV_TIMEOUT", "1.5"))   # per call; cold wide p90 1.25 s
 # The owner's SystemOne gateway (ADR-0075): the FLYWHEEL_LLM_* seam's host, path /v1/systemone. Slower than
 # TypeSafe's warm relay (wide p50 0.9-1.2 s, max 1.7 s measured 2026-10-03), hence its own per-call timeout.
@@ -2174,11 +2175,17 @@ def _jev_bench() -> list:
     if jevd is not None and any(t["keyed"] for t in jevd):   # a jevd without keys must not switch Jev off
         return jevd
     tiers = []
-    for entry in os.environ.get("ENFORCER_JEV_BENCH", f"ts:{JEV_MODEL}").split():
+    default_ts_model = JEV_DIRECT_TS_MODEL if JEV_MODEL == "auto" else JEV_MODEL
+    bench_spec = os.environ.get("ENFORCER_JEV_BENCH", f"ts:{JEV_MODEL}")
+    if "ENFORCER_JEV_BENCH" not in os.environ and JEV_MODEL == "auto":
+        bench_spec = f"ts:{default_ts_model}"
+    for entry in bench_spec.split():
         ep, _, model = entry.partition(":")
         if not model:
             continue
         if ep == "ts":
+            if model == "auto":
+                model = JEV_DIRECT_TS_MODEL
             tiers.append({"ep": "ts", "model": model, "url": JEV_URL, "timeout": JEV_TIMEOUT_S})
         elif ep == "gw" and JEV_GW_URL:
             tiers.append({"ep": "gw", "model": model, "url": JEV_GW_URL, "timeout": JEV_GW_TIMEOUT_S})
@@ -2234,7 +2241,8 @@ def _jev_call(state: dict, questions: dict, tier: dict, key: str, timeout: float
     owner without the route (404) or not listening falls back to one direct call. A gateway tier is always direct.
     A timeout is not retried on the same tier. A jevd tier is pinned to its provider, sends no key, and gives jevd
     this call's limit as its budget."""
-    body = {"model": tier["model"], "state": state, "questions": questions}
+    req_model = JEV_DIRECT_TS_MODEL if (tier["ep"] == "ts" and tier["model"] == "auto") else tier["model"]
+    body = {"model": req_model, "state": state, "questions": questions}
     if tier["ep"] == "jevd":
         hdr = {"User-Agent": JEV_USER_AGENT, "X-Jevd-Provider": tier["name"], "X-Jevd-Budget": f"{timeout:.3f}"}
         answers, model = _jev_answers(_post_json(_jev_direct_url(tier["url"], "jevd"), body, timeout, hdr),
