@@ -309,3 +309,50 @@ def test_a_span_tier_is_never_cut_before_its_span(monkeypatch):
     got.clear()
     jc.ask({}, {"q": {"type": "noul", "instructions": "x"}}, timeout=2.0, deadline=time.time() + 3.0)
     assert got[0][0] == "cc" and got[0][1] <= 3.0               # still bounded by the caller's deadline
+
+
+def test_gemini_tier_uses_higher_token_ceilings_and_typesafe_keeps_conservative_caps(jc, monkeypatch):
+    enf = jc.load_enforcer()
+    monkeypatch.setenv("JEV_CLIENT_MAX_TPS", "1e9")
+    monkeypatch.setenv("JEV_CLIENT_MAX_RPS", "1e9")
+    jc._RATE = jc._Rate()
+    gemini = {"ep": "jevd", "name": "gemini-decision", "model": "gemini-decision-1",
+              "url": "http://127.0.0.1:4377/v1/systemone", "timeout": 4.0, "keyed": True,
+              "protocol": "gemini-decisions"}
+    typesafe = {"ep": "jevd", "name": "typesafe", "model": "jev-1.14.0",
+                "url": "http://127.0.0.1:4377/v1/systemone", "timeout": 1.5, "keyed": True,
+                "protocol": "systemone"}
+
+    # >60k total tokens fits in 1 Gemini batch, whereas TypeSafe splits at 60k
+    qs = {f"q{i}": {"type": "noul", "instructions": "word " * 1500} for i in range(60)}
+    assert len(jc.batches({}, qs, tiers=[gemini])) == 1
+    assert len(jc.batches({}, qs, tiers=[typesafe])) > 1
+
+    # >30k single question fits Gemini (<= 100k) and still raises JevTooLarge for TypeSafe (negative control)
+    big_state = {"s": "word " * 35000}
+    big_q = {"q": {"type": "noul", "instructions": "x"}}
+    assert len(jc.batches(big_state, big_q, tiers=[gemini])) == 1
+    with pytest.raises(jc.JevTooLarge):
+        jc.batches(big_state, big_q, tiers=[typesafe])
+
+    # Fallback safety: if Gemini fails on an >60k batch, TypeSafe receives sub-batches <= 60k (zero 413)
+    sent = []
+
+    def post(url, body, timeout, headers=None):
+        toks = enf._jev_tokens(repr(body))
+        sent.append((body["model"], toks, len(body["questions"])))
+        if body["model"] == "gemini-decision-1":
+            raise _err(502)
+        assert toks <= jc.MAX_REQUEST_TOKENS + 5000
+        return {"answers": _yes(url, body), "model": body["model"]}
+    monkeypatch.setattr(enf, "_post_json", post)
+    ans, meta = jc.ask({}, qs, timeout=4.0, tiers=[gemini, typesafe], retries=0)
+    assert set(ans) == set(qs)
+    assert sent[0][0] == "gemini-decision-1" and sent[0][2] == 60
+    assert all(m == "jev-1.14.0" and n < 60 for m, _t, n in sent[1:])
+
+    # Fallback with single question >30k never calls TypeSafe with an oversized payload
+    sent.clear()
+    with pytest.raises(jc.JevError, match="JevTooLarge"):
+        jc.ask(big_state, big_q, timeout=4.0, tiers=[gemini, typesafe], retries=0)
+    assert [m for m, _t, _n in sent] == ["gemini-decision-1"]

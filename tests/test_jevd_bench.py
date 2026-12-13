@@ -258,3 +258,109 @@ def test_the_calibrator_sends_a_jevd_tier_through_the_hook_and_never_resends_a_t
     monkeypatch.setattr(enf, "_jev_call", lambda *a, **k: sends.append(1) or (_ for _ in ()).throw(TimeoutError("slow")))
     assert cal.call(enf, tier, {"request": "x"}, {}, 2.0)[3] == "TimeoutError"
     assert len(sends) == 1
+
+
+LADDER_V030 = [
+    {"name": "gemini-decision", "model": "gemini-decision-1", "timeout_s": 4.0, "span_s": None,
+     "key": True, "protocol": "gemini-decisions", "multimodal": True},
+    {"name": "commandcode", "model": "typesafe/jev-1.14.0", "timeout_s": 5.5, "span_s": 5.5,
+     "key": True, "protocol": "systemone", "multimodal": False},
+    {"name": "typesafe", "model": "jev-1.14.0", "timeout_s": 1.5, "span_s": None,
+     "key": True, "protocol": "systemone", "multimodal": False},
+    {"name": "gateway", "model": "openrouter/typesafe/jev-1.13", "timeout_s": 2.0, "span_s": None,
+     "key": True, "protocol": "systemone", "multimodal": False},
+]
+
+
+def test_1_6s_budget_starts_gemini_decision_with_clamped_budget_header(tmp_path, monkeypatch, jevd):
+    j = jevd(ladder=LADDER_V030)
+    mod = _load(tmp_path, monkeypatch, JEVD_URL=j.url, ENFORCER_JEV_BUDGET="1.6")
+    out = mod._jev_route("commit my staged changes please", "")
+    assert out["result"][0] == "offer"
+    ev = out["event"]
+    assert (ev["via"], ev["prov"], ev["model"], ev["tier"], ev["stage"]) == (
+        "jevd", "gemini-decision", "gemini-decision-1", 0, "full")
+    assert [c["prov"] for c in j.calls] == ["gemini-decision", "gemini-decision"]
+    assert all(0 < c["budget"] <= 1.6 for c in j.calls)
+
+
+def test_1_6s_budget_skips_commandcode_span_and_falls_back_to_clamped_typesafe(tmp_path, monkeypatch, jevd):
+    j = jevd(ladder=LADDER_V030, fail={"gemini-decision"})
+    mod = _load(tmp_path, monkeypatch, JEVD_URL=j.url, ENFORCER_JEV_BUDGET="1.6")
+    out = mod._jev_route("commit my staged changes please", "")
+    assert out["result"][0] == "offer"
+    ev = out["event"]
+    assert ev["prov"] == "typesafe" and ev["model"] == "jev-1.14.0"
+    assert ev["fell"] == [["gemini-decision-1", "HTTPError"], ["typesafe/jev-1.14.0", "NoTime"]]
+    assert [c["prov"] for c in j.calls] == ["gemini-decision", "typesafe", "typesafe"]
+    assert all(0 < c["budget"] <= 1.5 for c in j.calls if c["prov"] == "typesafe")
+
+
+def test_remaining_below_min_start_still_triggers_notime(tmp_path, monkeypatch, jevd):
+    j = jevd(ladder=LADDER_V030)
+    mod = _load(tmp_path, monkeypatch, JEVD_URL=j.url, ENFORCER_JEV_BUDGET="0.9")
+    out = mod._jev_route("commit my staged changes please", "")
+    assert out["result"] is None
+    assert j.calls == []
+    assert out["event"]["fell"][0] == ["gemini-decision-1", "NoTime"]
+
+
+def test_consult_widening_uses_gemini_decision_on_v030_and_honours_strict_pin(monkeypatch, jevd):
+    j = jevd(ladder=LADDER_V030)
+    monkeypatch.setenv("JEVD_URL", j.url)
+    monkeypatch.delenv("ENFORCER_JEV_MODEL", raising=False)
+    cf = _script("consult_fit")
+    monkeypatch.setattr(cf.jc, "_ENF", None)
+    seen = {}
+
+    def ask(state, qs, timeout, tiers=None, retries=0):
+        seen["tiers"] = tiers
+        return WIDE, {}
+
+    res = cf.jev_top("commit my staged changes", catalog_fn=lambda: list(CATALOG), ask_fn=ask, k=1)
+    assert len(res) == 1
+    assert [(t["ep"], t["name"], t["model"], t.get("protocol")) for t in seen["tiers"]] == [
+        ("jevd", "gemini-decision", "gemini-decision-1", "gemini-decisions")]
+
+    # Explicit ENFORCER_JEV_MODEL pin filters strictly
+    monkeypatch.setenv("ENFORCER_JEV_MODEL", "jev-1.14.0")
+    cf.jev_top("commit my staged changes", catalog_fn=lambda: list(CATALOG), ask_fn=ask, k=5)
+    assert [(t["ep"], t["name"], t["model"]) for t in seen["tiers"]] == [("jevd", "typesafe", "jev-1.14.0")]
+
+    # Negative control: pinning a stale model not on the v0.3.0 ladder fails strictly
+    monkeypatch.setenv("ENFORCER_JEV_MODEL", "jev-1.13.0")
+    with pytest.raises(cf.jc.JevError):
+        cf.jev_top("commit my staged changes", catalog_fn=lambda: list(CATALOG), ask_fn=ask)
+
+
+def test_sieve_recall_jev_setup_works_on_v030_and_honours_strict_pin(monkeypatch, jevd):
+    j = jevd(ladder=LADDER_V030)
+    monkeypatch.setenv("JEVD_URL", j.url)
+    monkeypatch.delenv("ENFORCER_JEV_MODEL", raising=False)
+    sr = _script("sieve_recall")
+    import jev_client as jc_mod
+    monkeypatch.setattr(jc_mod, "_ENF", None)
+    enf = jc_mod.load_enforcer()
+    monkeypatch.setattr(enf, "_jev_catalog", lambda: list(CATALOG))
+    _qs, tier, _ask = sr.jev_setup()
+    assert (tier["name"], tier["model"]) == ("gemini-decision", "gemini-decision-1")
+
+    monkeypatch.setenv("ENFORCER_JEV_MODEL", "jev-1.14.0")
+    _qs2, tier2, _ask2 = sr.jev_setup()
+    assert (tier2["name"], tier2["model"]) == ("typesafe", "jev-1.14.0")
+
+    monkeypatch.setenv("ENFORCER_JEV_MODEL", "jev-1.13.0")
+    with pytest.raises(sr.EngineError):
+        sr.jev_setup()
+
+
+def test_calibrator_resolves_auto_model_to_v030_ladder(monkeypatch, jevd):
+    j = jevd(ladder=LADDER_V030)
+    monkeypatch.setenv("JEVD_URL", j.url)
+    monkeypatch.delenv("ENFORCER_JEV_MODEL", raising=False)
+    cal = _script("calibrate_jev_gate")
+    monkeypatch.setattr(cal, "ENF", None)
+    enf = cal.load_enforcer()
+    import types
+    t = cal.tier_for(enf, types.SimpleNamespace(model="auto", endpoint="ts"))
+    assert (t["ep"], t["name"], t["model"]) == ("jevd", "gemini-decision", "gemini-decision-1")

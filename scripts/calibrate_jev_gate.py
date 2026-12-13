@@ -140,9 +140,17 @@ def ckey(variant, model, state, cands):
 
 
 def tier_for(enf, a):
-    """The bench tier that serves `--model` (ADR-0075): the hook's own tier when the bench lists the model,
-    else one built on `--endpoint` (ts = TypeSafe, gw = the owner's gateway, cc = Command Code, ADR-0079)."""
-    for t in enf._jev_bench():
+    """The bench tier that serves `--model` (ADR-0075): the hook's own tier when the bench lists the model
+    (or the first keyed bench tier when `--model` is "auto"), else one built on `--endpoint` (ts = TypeSafe,
+    gw = the owner's gateway, cc = Command Code, ADR-0079)."""
+    bench = enf._jev_bench()
+    if not a.model or a.model == "auto":
+        keyed = [t for t in bench if enf._jev_key(t)]
+        if keyed:
+            return keyed[0]
+        if bench:
+            return bench[0]
+    for t in bench:
         if t["model"] == a.model:
             return t
     if a.endpoint == "gw":
@@ -153,6 +161,12 @@ def tier_for(enf, a):
         return {"ep": "cc", "model": a.model, "url": enf.JEV_CC_URL, "timeout": enf.JEV_CC_TIMEOUT_S,
                 "span": enf.JEV_CC_TIMEOUT_S}
     return {"ep": "ts", "model": a.model, "url": enf.JEV_URL, "timeout": enf.JEV_TIMEOUT_S}
+
+
+def resolved_model(enf, a):
+    if a.model and a.model != "auto":
+        return a.model
+    return tier_for(enf, SimpleNamespace(model="auto", endpoint=getattr(a, "endpoint", "ts")))["model"]
 
 
 def call(enf, tier, state, qs, timeout):
@@ -224,6 +238,7 @@ def read_cache():
 def cmd_replay(a):
     enf = load_enforcer()
     tier = tier_for(enf, a)
+    model = tier["model"] if (not a.model or a.model == "auto") else a.model
     if not enf._jev_key(tier):
         sys.exit(f"no Jev key for the {tier['ep']} endpoint")
     pos, unl = pick(enf, load_corpus(a.corpus), a.unlabelled, a.seed)
@@ -253,7 +268,7 @@ def cmd_replay(a):
         todo = []
         for u, r in rows.items():
             st, cands = build_state(r, variant), shelves.get((u, variant), [])
-            k = ckey(variant, a.model, st, cands)
+            k = ckey(variant, model, st, cands)
             hit = cache.get(k)
             if cands and not (hit and usable(hit, shape) and (a.shelf != "wide" or hit.get("cat") == cat_h)):
                 todo.append((u, k, st, cands))
@@ -269,7 +284,7 @@ def cmd_replay(a):
                 if ans is None:
                     fails += 1
                     continue
-                fh.write(json.dumps({"k": k, "variant": variant, "model": a.model, "uuid": u, "src": a.shelf, "cat": cat_h, "qs": shape,
+                fh.write(json.dumps({"k": k, "variant": variant, "model": model, "uuid": u, "src": a.shelf, "cat": cat_h, "qs": shape,
                                      "shelf": [n for n, _ in cands], "ans": ans, "ms": ms,
                                      "usage": usage}) + "\n")
                 fh.flush()
@@ -314,8 +329,9 @@ def scored(enf, a):
     pinned = getattr(a, "catalog_hash", None)
     cat_h = (pinned or catalog_hash(live_catalog())) if a.shelf == "wide" else None
     shape = question_shape(enf)
+    model = resolved_model(enf, a)
     same = [rec for rec in read_cache().values()
-            if rec["variant"] == a.variant and rec["model"] == a.model and rec.get("src", "mpnet") == a.shelf]
+            if rec["variant"] == a.variant and rec["model"] == model and rec.get("src", "mpnet") == a.shelf]
     by_uuid = {rec["uuid"]: rec for rec in same if rec.get("cat") == cat_h and usable(rec, shape)}
     P = [(r, by_uuid[r["uuid"]]) for r in pos if r["uuid"] in by_uuid]
     U = [(r, by_uuid[r["uuid"]]) for r in unl if r["uuid"] in by_uuid]
@@ -325,7 +341,7 @@ def scored(enf, a):
             if usable(rec, shape):
                 c = rec.get("cat") or "unrecorded"   # exploratory records predate the field
                 held[c] = held.get(c, 0) + 1
-        sys.exit(f"no cached {a.variant}/{a.model}/{a.shelf} answers for catalogue {cat_h} in question shape {shape}; "
+        sys.exit(f"no cached {a.variant}/{model}/{a.shelf} answers for catalogue {cat_h} in question shape {shape}; "
                  f"the cache holds (catalogue: answers) {held or 'nothing usable'} — score one with --catalog-hash, "
                  f"or re-run `replay` on today's catalogue")
     print(f"scored {len(P)}/{len(pos)} positives, {len(U)}/{len(unl)} traffic (catalogue {cat_h}, shape {shape})",
@@ -498,11 +514,12 @@ def wide_answers(enf, a, rows, catalog):
     shape = question_shape(enf)
     cache = {k: rec for k, rec in cache.items() if usable(rec, shape)}
     tier = tier_for(enf, a)
+    model = tier["model"] if (not a.model or a.model == "auto") else a.model
     key = enf._jev_key(tier)
     todo, keys = [], {}
     for r in rows:
         st = build_state(r, a.variant)
-        k = hashlib.sha256(json.dumps([a.variant, a.model, st, catalog], sort_keys=True).encode()).hexdigest()[:20]
+        k = hashlib.sha256(json.dumps([a.variant, model, st, catalog], sort_keys=True).encode()).hexdigest()[:20]
         keys[r["uuid"]] = k
         if k not in cache:
             todo.append((r, k, st))
@@ -945,12 +962,13 @@ def cmd_replay_gate(a):
     tier = tier_for(enf, a)
     if not enf._jev_key(tier) and not a.dry_run:
         sys.exit(f"no Jev key for the {tier['ep']} endpoint")
+    model = tier["model"] if (not a.model or a.model == "auto") else a.model
     pos, unl = pick(enf, load_corpus(a.corpus), a.unlabelled, a.seed)
     rows = {r["uuid"]: r for r in pos + unl}
     catalog = live_catalog()
     cat_h = catalog_hash(catalog)
     adv = adversarial_set(enf, pos)
-    g = SimpleNamespace(enf=enf, tier=tier, model=a.model, cat=cat_h, shape=question_shape(enf), desc=dict(catalog),
+    g = SimpleNamespace(enf=enf, tier=tier, model=model, cat=cat_h, shape=question_shape(enf), desc=dict(catalog),
                         wide_qs=enf._jev_wide_questions(catalog), cache=read_gate_cache(), dry=a.dry_run,
                         pending={}, sent=0, fh=None, found={})
     print(f"{len(pos)} positives, {len(unl)} traffic, {len(rows)} unique turns, {len(adv)} adversarial turns; "
@@ -1050,10 +1068,11 @@ def cmd_hist_compare(a):
     snap = CAL_DIR / f"catalog-{cat_h}.json"
     catalog = dict(json.loads(snap.read_text())) if snap.exists() else dict(live_catalog())
     allrows = list({r["uuid"]: r for r in pos + unl}.values())   # a positive can also be in the traffic sample
-    held = gate_records(enf, allrows, adversarial_set(enf, pos), a.model, cat_h, catalog, question_shape(enf),
+    model = resolved_model(enf, a)
+    held = gate_records(enf, allrows, adversarial_set(enf, pos), model, cat_h, catalog, question_shape(enf),
                         read_gate_cache())
     if not held:
-        sys.exit(f"no gate answers for {a.model} on catalogue {cat_h}; run "
+        sys.exit(f"no gate answers for {model} on catalogue {cat_h}; run "
                  f"`replay --shelf wide --gate --variants ctx hist` first")
     installed = {n.split(":")[-1] for n in catalog}
     budget_ms, reask_ms = int(enf.JEV_BUDGET_S * 1000), int(enf.JEV_REASK_MIN_S * 1000)
@@ -1116,7 +1135,7 @@ def cmd_hist_compare(a):
          "ctx_recall": recall(P, "ctx"), "hist_recall": recall(P, "hist"),
          "ctx_false_no": fno("ctx"), "hist_false_no": fno("hist"), "hist_rerank_p90": pctl(hist_ms, .9),
          "route_p90": pctl(route, .9), "fit_p90": pctl(fit_ms, .9), "adv_n": len(adv_ids), "adv_skips": adv_skips}
-    print(f"gate answers: {len(held)} turns, model {a.model}, catalogue {cat_h}; {len(P)} positives with the used "
+    print(f"gate answers: {len(held)} turns, model {model}, catalogue {cat_h}; {len(P)} positives with the used "
           f"skill installed ({len(follow)} follow-up: previous assistant message, <= {FOLLOW_WORDS} words); "
           f"call failures counted as misses: {errs or 'none'}; turns with no cached record at all: {unscored}; "
           f"turns whose wide call failed (no rerank, a miss at the timeout): "
@@ -1171,7 +1190,7 @@ def main():
     for name in ("replay", "curve", "fit", "rank", "wide", "policy"):
         s = sub.add_parser(name)
         s.add_argument("--corpus", type=Path, default=CORPUS)
-        s.add_argument("--model", default=os.environ.get("ENFORCER_JEV_MODEL", "jev-1.13.0"))
+        s.add_argument("--model", default=os.environ.get("ENFORCER_JEV_MODEL", "auto"))
         s.add_argument("--unlabelled", type=int, default=300, help="random traffic sample for the skip share")
         s.add_argument("--seed", type=int, default=20260926)
         s.add_argument("--shelf", default="mpnet", choices=("mpnet", "wide"),
@@ -1198,7 +1217,7 @@ def main():
             s.add_argument("--holdout-from", default="2026-09-01", help="fit before this local date, test from it")
     s = sub.add_parser("hist-compare")
     s.add_argument("--corpus", type=Path, default=CORPUS)
-    s.add_argument("--model", default=os.environ.get("ENFORCER_JEV_MODEL", "jev-1.13.0"))
+    s.add_argument("--model", default=os.environ.get("ENFORCER_JEV_MODEL", "auto"))
     s.add_argument("--unlabelled", type=int, default=300)
     s.add_argument("--seed", type=int, default=20260926)
     s.add_argument("--catalog-hash", help="compare the cached gate answers of this catalogue instead of today's")

@@ -1563,7 +1563,7 @@ JEV_URL = os.environ.get("ENFORCER_JEV_URL", "https://api.typesafe.ai/v1/systemo
 JEV_RELAY_URL = (f"http://{EMBED_HOST}:{EMBED_PORT}/jev"
                  if EMBED_HOST in ("127.0.0.1", "localhost", "::1")
                  and (urllib.parse.urlsplit(JEV_URL).hostname or "").lower() == "api.typesafe.ai" else None)
-JEV_MODEL = os.environ.get("ENFORCER_JEV_MODEL", "jev-1.13.0")   # pinned: jev-latest drifts
+JEV_MODEL = os.environ.get("ENFORCER_JEV_MODEL", "auto")   # "auto" follows jevd's ladder; explicit env pin still holds
 JEV_TIMEOUT_S = float(os.environ.get("ENFORCER_JEV_TIMEOUT", "1.5"))   # per call; cold wide p90 1.25 s
 # The owner's SystemOne gateway (ADR-0075): the FLYWHEEL_LLM_* seam's host, path /v1/systemone. Slower than
 # TypeSafe's warm relay (wide p50 0.9-1.2 s, max 1.7 s measured 2026-10-03), hence its own per-call timeout.
@@ -1606,6 +1606,7 @@ JEV_GW_TIMEOUT_S = float(os.environ.get("ENFORCER_JEV_GATEWAY_TIMEOUT", "2.0"))
 # join and Claude Code kills the hook at 10 s (hooks/hooks.json), so a larger budget would trade a slow offer for
 # no offer at all. A harness that kills the enforcer sooner passes a smaller budget.
 JEV_BUDGET_S = min(float(os.environ.get("ENFORCER_JEV_BUDGET", "7.8")), 7.8)
+JEV_MIN_START_S = 1.0   # minimum remaining budget to start a non-span tier (clamped to remaining)
 JEV_FITS_FLOOR = float(os.environ.get("ENFORCER_JEV_FITS_FLOOR", "0.30"))
 JEV_MAX_CHARS = 4000
 JEV_CHUNK = 250          # a Choice holds at most 255 options
@@ -2154,6 +2155,8 @@ def _jevd_ladder():
                     "url": JEVD_URL + "/v1/systemone", "timeout": float(p["timeout_s"]), "keyed": bool(p.get("key"))}
             if p.get("span_s"):
                 tier["span"] = float(p["span_s"])
+            if p.get("protocol"):
+                tier["protocol"] = str(p["protocol"])
             tiers.append(tier)
         return tiers or None
     except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
@@ -2220,7 +2223,7 @@ def _jev_answers(resp: dict, pinned: str = None):
     because a new dated snapshot under the same pin is a model update the ledger should show."""
     pinned = pinned or JEV_MODEL
     model = resp.get("model")
-    if model is not None and _jev_model_base(model) != _jev_model_base(pinned):
+    if pinned and pinned != "auto" and model is not None and _jev_model_base(model) != _jev_model_base(pinned):
         raise JevModelMismatch(f"Jev answered with {model!r}, pinned {pinned!r}")
     return resp["answers"], model
 
@@ -2333,13 +2336,15 @@ def _jev_route(prompt: str, transcript_path: str, sink: dict | None = None,
         if not key:
             fell.append([tier["model"], "NoKey"])
             continue
-        if deadline - time.time() < tier["timeout"]:
+        remaining = deadline - time.time()
+        min_start = tier["span"] if "span" in tier else min(JEV_MIN_START_S, tier["timeout"])
+        if remaining < min_start:
             fell.append([tier["model"], "NoTime"])
             continue
         tdl = min(deadline, time.time() + tier.get("span", JEV_BUDGET_S))
         try:
             wide, via, answered = _jev_call_capped(state, _jev_wide_questions(catalog), tier, key,
-                                  min(tier["timeout"], tdl - time.time()))
+                                  max(0.05, min(tier["timeout"], tdl - time.time())))
             t1 = time.time()
             shortlist = [(n, desc[n]) for n in _jev_shortlist(wide) if n in desc]
             if not shortlist:

@@ -364,7 +364,8 @@ def test_gate_mode_caches_failures_as_misses(cal, monkeypatch, tmp_path):
     assert len(recs) == 1 and recs[0]["kind"] == "wide" and recs[0]["ans"] is None
     assert recs[0]["err"] == "TimeoutError"
     assert recs[0]["ms"] == int(enf.JEV_TIMEOUT_S * 1000)         # a miss costs the whole timeout
-    assert asked == [{"tiers": [enf._jev_bench()[0]], "retries": 0, "workers": 1}]
+    assert asked == [{"tiers": [{"ep": "ts", "model": "jev-1.13.0", "url": enf.JEV_URL, "timeout": enf.JEV_TIMEOUT_S}],
+                      "retries": 0, "workers": 1}]
     C.cmd_replay_gate(gate_args())                                  # cached: one attempt per call, ever
     assert len(asked) == 1
 

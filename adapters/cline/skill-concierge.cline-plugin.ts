@@ -20,8 +20,8 @@
  * The prompt is read in beforeModel because Cline calls beforeRun before it
  * adds the run's input message. Each run starts two enforcer passes: the full
  * one (Jev ranks the whole shelf) and a
- * fast preview (ENFORCER_JEV_ROUTER=0, ~0.3 s). The full pass runs on jevd's
- * TypeSafe tier only (ENFORCER_JEV_TIER=typesafe, ~0.7-0.9 s live), so the first
+ * fast preview (ENFORCER_JEV_ROUTER=0, ~0.3 s). The full pass uses jevd's
+ * ladder by default (or ENFORCER_JEV_TIER if explicitly set in env), so the first
  * model call usually carries it; the preview covers a slow or failed pass, and
  * later calls carry the full menu once it lands. Both passes run with
  * ENFORCER_LEDGER=defer and hand their offer row back, so the turn's one offer
@@ -40,9 +40,9 @@ import { fileURLToPath } from "node:url";
 // travels in and out inside that window too; 2 s leaves room for a long transcript.
 const HOOK_BUDGET_MS = 2000;
 const ENFORCER_TIMEOUT_MS = 20000;
-// ADR-0087 (owner's choice: TypeSafe only for Cline): the full pass runs on jevd's TypeSafe tier alone,
-// whose full route (~0.7-0.9 s live) fits the first model call's 2 s wait; Command Code's takes 2-2.5 s.
-const JEV_TIER = "typesafe";
+// Use jevd's ladder by default (#1 gemini-decision-1 fits inside the 2 s wait);
+// still honour an explicit ENFORCER_JEV_TIER override when set in the process env.
+const JEV_TIER = (process.env["ENFORCER_JEV_TIER"] ?? "").trim();
 const MAX_TRACKED_RUNS = 32;
 
 type Json = Record<string, unknown>;
@@ -209,7 +209,7 @@ function startRun(runId: string, prompt: { id: string; text: string }, sid: stri
   const payload = { prompt: prompt.text, session_id: sid };
   const state = { promptId: prompt.id, sid } as RunState;
   state.menu = run("enforcer.py", payload, ENFORCER_TIMEOUT_MS,
-    { ENFORCER_LEDGER: "defer", ENFORCER_JEV_TIER: JEV_TIER }).then((out) => {
+    { ENFORCER_LEDGER: "defer", ...(JEV_TIER ? { ENFORCER_JEV_TIER: JEV_TIER } : {}) }).then((out) => {
     state.offer = offerOf(out);
     return additionalContext(out);
   });

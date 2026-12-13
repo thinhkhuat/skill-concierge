@@ -68,7 +68,8 @@ def _calls(mod, monkeypatch, behaviour):
 
 def test_unset_bench_is_typesafe_alone(tmp_path, monkeypatch):
     mod = _load(tmp_path, monkeypatch)
-    assert [(t["ep"], t["model"], t["timeout"]) for t in mod._jev_bench()] == [("ts", "jev-1.13.0", 1.5)]
+    assert [(t["ep"], t["model"], t["timeout"]) for t in mod._jev_bench()] == [("ts", mod.JEV_MODEL, 1.5)]
+    assert mod.JEV_MODEL == "auto"
 
 
 def test_bench_parses_tiers_in_order(tmp_path, monkeypatch):
@@ -170,7 +171,7 @@ def test_a_tier_without_a_key_is_skipped(tmp_path, monkeypatch):
 
 def test_a_tier_that_cannot_fit_the_budget_is_not_started(tmp_path, monkeypatch):
     mod = _bench(tmp_path, monkeypatch)
-    monkeypatch.setattr(mod, "JEV_BUDGET_S", 2.5)                      # after a 1 s failure, 1.5 s is left
+    monkeypatch.setattr(mod, "JEV_BUDGET_S", 1.9)                      # after a 1 s failure, 0.9 s < MIN_START_S is left
     clock = {"t": 1000.0}
     monkeypatch.setattr(mod.time, "time", lambda: clock["t"])
 
@@ -181,6 +182,25 @@ def test_a_tier_that_cannot_fit_the_budget_is_not_started(tmp_path, monkeypatch)
     out = mod._jev_route("commit the work now please", "")
     assert out["result"] is None
     assert out["event"]["fell"] == [["jev-1.13.0", "HTTPError"], ["openrouter/typesafe/jev-1.13", "NoTime"],
+                                    ["oc/jev-1.13-free", "NoTime"], ["ocz/jev-1.13-free", "NoTime"]]
+
+
+def test_a_non_span_tier_starts_with_clamped_timeout_when_remaining_clears_min_start(tmp_path, monkeypatch):
+    mod = _bench(tmp_path, monkeypatch)
+    monkeypatch.setattr(mod, "JEV_BUDGET_S", 2.5)                      # after a 1 s failure, 1.5 s >= 1.0 s is left
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(mod.time, "time", lambda: clock["t"])
+    seen = []
+
+    def fake(state, questions, tier, key, timeout):
+        seen.append((tier["model"], round(timeout, 3)))
+        clock["t"] += 1.0
+        raise urllib.error.HTTPError("u", 503, "busy", {}, None)
+    monkeypatch.setattr(mod, "_jev_call", fake)
+    out = mod._jev_route("commit the work now please", "")
+    assert out["result"] is None
+    assert seen == [("jev-1.13.0", 1.5), ("openrouter/typesafe/jev-1.13", 1.5)]
+    assert out["event"]["fell"] == [["jev-1.13.0", "HTTPError"], ["openrouter/typesafe/jev-1.13", "HTTPError"],
                                     ["oc/jev-1.13-free", "NoTime"], ["ocz/jev-1.13-free", "NoTime"]]
 
 

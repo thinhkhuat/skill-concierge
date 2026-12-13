@@ -189,3 +189,12 @@ def test_a_different_returned_model_is_an_error(tmp_path, monkeypatch, returned,
     else:
         with pytest.raises(mod.JevModelMismatch):
             _call(mod)
+
+
+def test_auto_model_accepts_any_returned_model_while_explicit_pin_stays_strict(tmp_path, monkeypatch):
+    mod = _load(tmp_path)
+    monkeypatch.setattr(mod, "JEV_MODEL", "auto")
+    assert mod._jev_answers({"answers": {"ok": 1}, "model": "jev-1.14.0"}) == ({"ok": 1}, "jev-1.14.0")
+    assert mod._jev_answers({"answers": {"ok": 1}, "model": "gemini-decision-1"}) == ({"ok": 1}, "gemini-decision-1")
+    with pytest.raises(mod.JevModelMismatch):
+        mod._jev_answers({"answers": {"ok": 1}, "model": "jev-1.14.0"}, pinned="jev-1.13.0")

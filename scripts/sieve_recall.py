@@ -1606,21 +1606,19 @@ def jev_top(text, wide_questions, tier, ask, k=JEV_TOP_K):
 
 
 def jev_setup():
-    """(wide_questions, ts tier, ask) from the live enforcer and jev_client; EngineError when Jev
-    cannot run at all (no ts tier, no key, empty catalogue) so a config error is not read as a
+    """(wide_questions, widen tier, ask) from the live enforcer and jev_client; EngineError when Jev
+    cannot run at all (no tier, no key, empty catalogue) so a config error is not read as a
     per-case failure."""
     import jev_client
     enf = jev_client.load_enforcer()
-    # TypeSafe, which this widening was gated on (ADR-0078): the env bench's first ts tier, or the rung of jevd's
-    # ladder that serves the pinned TypeSafe model (ADR-0080)
-    tiers = [t for t in enf._jev_bench()
-             if t["ep"] == "ts" or (t["ep"] == "jevd" and t["model"] == enf.JEV_MODEL)]
-    if not tiers or not enf._jev_key(tiers[0]):
-        raise EngineError(f"Jev: no {enf.JEV_MODEL} tier or no key for it")
+    try:
+        tier = jev_client.select_widen_tier(enf)
+    except jev_client.JevError as e:
+        raise EngineError(f"Jev: {e}") from None
     cat = enf._jev_catalog()
     if not cat:
         raise EngineError("Jev: the installed catalogue is empty")
-    return enf._jev_wide_questions(cat), tiers[0], jev_client.ask
+    return enf._jev_wide_questions(cat), tier, jev_client.ask
 
 
 def _row2(case, rows, k, ms, extra=None):

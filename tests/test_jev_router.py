@@ -199,7 +199,7 @@ def test_malformed_rerank_answer_keeps_the_wide_menu(tmp_path, monkeypatch):
         _, _, _embed, rows = _run(mod, monkeypatch, rerank=bad)
         jev = rows[-1]["jev"]
         assert rows[-1]["band"] == "offer" and jev["stage"] == "wide"
-        assert jev["fell"] == [["jev-1.13.0", "ValueError"]] and "err" not in jev
+        assert jev["fell"] == [[mod.JEV_MODEL, "ValueError"]] and "err" not in jev
 
 
 def test_blown_budget_is_abandoned(tmp_path, monkeypatch):

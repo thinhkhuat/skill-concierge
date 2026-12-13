@@ -26,8 +26,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ENFORCER = Path(__file__).resolve().parent.parent / "hooks" / "scripts" / "enforcer.py"
-MAX_REQUEST_TOKENS = 60000        # Jev: 64k per request (state + every question)
-MAX_STATE_PLUS_QUESTION = 30000   # Jev: 32k for state + the single longest question
+MAX_REQUEST_TOKENS = 60000        # TypeSafe Jev: 64k per request (state + every question)
+MAX_STATE_PLUS_QUESTION = 30000   # TypeSafe Jev: 32k for state + the single longest question
+GEMINI_MAX_REQUEST_TOKENS = 200000      # Gemini Decisions: larger request context window
+GEMINI_MAX_STATE_PLUS_QUESTION = 100000
+_DEFAULT_MAX_REQUEST_TOKENS = MAX_REQUEST_TOKENS
+_DEFAULT_MAX_STATE_PLUS_QUESTION = MAX_STATE_PLUS_QUESTION
 
 _ENF = None
 _LOAD_LOCK = threading.Lock()
@@ -67,16 +71,62 @@ def load_enforcer():
     return _ENF
 
 
-def batches(state: dict, questions: dict) -> list:
-    """Greedy split in insertion order: each batch stays under MAX_REQUEST_TOKENS in total."""
+def _is_gemini_tier(tier: dict) -> bool:
+    """True when `tier` routes to a Gemini Decisions rung (larger token limits)."""
+    if not isinstance(tier, dict):
+        return False
+    return (tier.get("protocol") == "gemini-decisions"
+            or tier.get("name") == "gemini-decision"
+            or "gemini-decision" in str(tier.get("model") or "").lower())
+
+
+def _tier_limits(enf, tiers=None) -> tuple:
+    """(max_request_tokens, max_state_plus_question) for the active tier list, respecting test overrides."""
+    req_cap = MAX_REQUEST_TOKENS
+    spq_cap = MAX_STATE_PLUS_QUESTION
+    if tiers:
+        first = next((t for t in tiers if enf._jev_key(t)), tiers[0])
+        if _is_gemini_tier(first):
+            if req_cap == _DEFAULT_MAX_REQUEST_TOKENS:
+                req_cap = GEMINI_MAX_REQUEST_TOKENS
+            if spq_cap == _DEFAULT_MAX_STATE_PLUS_QUESTION:
+                spq_cap = GEMINI_MAX_STATE_PLUS_QUESTION
+    return req_cap, spq_cap
+
+
+def select_widen_tier(enf=None) -> dict:
+    """Pick the tier for `consult_fit.py widen` / `sieve_recall.py`.
+    Explicit ENFORCER_JEV_MODEL (not "auto") filters strictly; otherwise prefer the first keyed
+    non-span jevd rung (e.g. gemini-decision-1, typesafe), then any keyed jevd rung, then env `ts`."""
+    enf = enf or load_enforcer()
+    bench = enf._jev_bench()
+    pin = (os.environ.get("ENFORCER_JEV_MODEL") or enf.JEV_MODEL or "").strip()
+    if pin and pin != "auto":
+        tiers = [t for t in bench if enf._jev_key(t) and t["model"] == pin]
+        if not tiers:
+            raise JevError(f"no {pin} tier or no key for it")
+        return tiers[0]
+    jevd = [t for t in bench if t["ep"] == "jevd" and enf._jev_key(t)]
+    if jevd:
+        non_span = [t for t in jevd if "span" not in t]
+        return (non_span or jevd)[0]
+    ts = [t for t in bench if t["ep"] == "ts" and enf._jev_key(t)]
+    if ts:
+        return ts[0]
+    raise JevError(f"no {enf.JEV_MODEL} tier or no key for it")
+
+
+def batches(state: dict, questions: dict, tiers: list = None) -> list:
+    """Greedy split in insertion order: each batch stays under the tier-aware request token limit."""
     enf = load_enforcer()
+    req_cap, spq_cap = _tier_limits(enf, tiers)
     base = enf._jev_tokens(json.dumps(state))
     out, cur, used = [], {}, base
     for k, q in questions.items():
         t = enf._jev_tokens(json.dumps({k: q})) + 1
-        if base + t > MAX_STATE_PLUS_QUESTION:
+        if base + t > spq_cap:
             raise JevTooLarge(k)
-        if cur and used + t > MAX_REQUEST_TOKENS:
+        if cur and used + t > req_cap:
             out.append(cur)
             cur, used = {}, base
         cur[k] = q
@@ -117,39 +167,62 @@ def _retry_after(e) -> float:
         return 1.5
 
 
+def _send_batch(enf, state, qs, tier, key, tokens, timeout, deadline, retries, stop):
+    for attempt in range(retries + 1):
+        if stop is not None and stop.is_set():
+            raise JevError("Aborted")
+        left = deadline - time.time()
+        if left < 0.25 or not _RATE.wait(tokens, deadline - 0.25):
+            raise JevError("Deadline")
+        try:
+            # a span tier (Command Code) is never cut before its span (ADR-0079): cutting it early bills
+            # it and the next tier for one answer
+            return enf._jev_call(state, qs, tier, key,
+                                 min(max(timeout, tier.get("span", 0.0)), deadline - time.time()))
+        except urllib.error.HTTPError as e:
+            if e.code == 429 and attempt < retries:
+                pause = _retry_after(e)
+                if time.time() + pause > deadline - 0.25:
+                    raise JevError("Deadline") from None
+                time.sleep(pause)
+                continue
+            raise
+
+
 def _ask_batch(enf, state, qs, tiers, timeout, deadline, retries, stop=None):
     """(answers, via, model) for one batch; raises JevError with the last error's class name. `stop` is set
     when another batch of the same ask has failed: no further request is started for a doomed answer."""
     tokens = enf._jev_tokens(json.dumps({"state": state, "questions": qs}))
+    ask_req_cap, ask_spq_cap = _tier_limits(enf, tiers)
     err = "NoTier"
     for tier in tiers:
         key = enf._jev_key(tier)
         if not key:
             err = "NoKey"
             continue
-        for attempt in range(retries + 1):
-            if stop is not None and stop.is_set():
-                raise JevError("Aborted")
-            left = deadline - time.time()
-            if left < 0.25 or not _RATE.wait(tokens, deadline - 0.25):
-                raise JevError("Deadline")
-            try:
-                # a span tier (Command Code) is never cut before its span (ADR-0079): cutting it early bills
-                # it and the next tier for one answer
-                return enf._jev_call(state, qs, tier, key,
-                                     min(max(timeout, tier.get("span", 0.0)), deadline - time.time()))
-            except urllib.error.HTTPError as e:
-                err = type(e).__name__
-                if e.code == 429 and attempt < retries:
-                    pause = _retry_after(e)
-                    if time.time() + pause > deadline - 0.25:
-                        raise JevError("Deadline") from None
-                    time.sleep(pause)
-                    continue
-                break
-            except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as e:
-                err = type(e).__name__
-                break
+        req_cap, spq_cap = _tier_limits(enf, [tier])
+        try:
+            if tokens > req_cap or req_cap < ask_req_cap or spq_cap < ask_spq_cap:
+                sub_parts = batches(state, qs, tiers=[tier]) or [qs]
+            else:
+                sub_parts = [qs]
+        except JevTooLarge:
+            err = "JevTooLarge"
+            continue
+        try:
+            if len(sub_parts) == 1:
+                return _send_batch(enf, state, sub_parts[0], tier, key, tokens, timeout, deadline, retries, stop)
+            merged = {}
+            via = model = None
+            for sub in sub_parts:
+                sub_toks = enf._jev_tokens(json.dumps({"state": state, "questions": sub}))
+                ans, via, model = _send_batch(enf, state, sub, tier, key, sub_toks, timeout, deadline, retries, stop)
+                merged.update(ans)
+            return merged, via, model
+        except JevError:
+            raise
+        except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as e:
+            err = type(e).__name__
     raise JevError(err)
 
 
@@ -160,7 +233,7 @@ def ask(state: dict, questions: dict, timeout: float, deadline: float = None, ti
     t0 = time.time()
     deadline = deadline if deadline is not None else t0 + 60
     tiers = tiers if tiers is not None else enf._jev_bench()
-    parts = batches(state, questions)
+    parts = batches(state, questions, tiers=tiers)
     stop = threading.Event()
 
     def one(qs):

@@ -384,25 +384,20 @@ def jev_round_robin(answers: dict) -> list:
     return out
 
 
-def jev_top(task: str, catalog_fn=None, ask_fn=None) -> list:
-    """[(name, description)] Jev's top WIDEN_JEV_K for the cleaned request. Raises on any failure."""
+def jev_top(task: str, catalog_fn=None, ask_fn=None, k: int = WIDEN_JEV_K) -> list:
+    """[(name, description)] Jev's top `k` (default WIDEN_JEV_K) for the cleaned request. Raises on any failure."""
     if not task:
         raise jc.JevError("empty request")
     enf = jc.load_enforcer()
-    # TypeSafe, which this widening was gated on (ADR-0078): the env bench's first ts tier, or the rung of jevd's
-    # ladder that serves the pinned TypeSafe model (ADR-0080)
-    tiers = [t for t in enf._jev_bench()
-             if t["ep"] == "ts" or (t["ep"] == "jevd" and t["model"] == enf.JEV_MODEL)]
-    if not tiers or not enf._jev_key(tiers[0]):
-        raise jc.JevError(f"no {enf.JEV_MODEL} tier or no key for it")
+    tier = jc.select_widen_tier(enf)
     cat = (catalog_fn or enf._jev_catalog)()
     if not cat:
         raise jc.JevError("installed catalogue is empty")
     state = {"request": task, "recent_context": "", "skills_already_loaded_this_session": []}
     answers, _meta = (ask_fn or jc.ask)(state, enf._jev_wide_questions(cat), WIDEN_TIMEOUT,
-                                        tiers=[tiers[0]], retries=0)
+                                        tiers=[tier], retries=0)
     desc = dict(cat)
-    return [(n, desc.get(n, "")) for n in jev_round_robin(answers)[:WIDEN_JEV_K]]
+    return [(n, desc.get(n, "")) for n in jev_round_robin(answers)[:k]]
 
 
 def widen_rows(jev: list, sieve_rows: list, cut: int = WIDEN_CUT) -> list:

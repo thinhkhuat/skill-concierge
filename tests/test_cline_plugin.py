@@ -144,12 +144,16 @@ def test_slow_menu_sends_the_preview_first_then_the_full_menu(fake):
     assert "MENU for: refactor the auth middleware" in _text(second)
 
 
-def test_the_full_pass_runs_on_typesafe_only(fake):
-    """The owner's choice (ADR-0087): Cline's Jev route bills one provider, TypeSafe."""
+def test_the_full_pass_is_unpinned_by_default_and_honours_env_override(fake):
+    """jevd v0.3.0: Cline leaves ENFORCER_JEV_TIER unset by default (#1 gemini-decision-1), while
+    honouring an explicit ENFORCER_JEV_TIER override when present in the environment."""
     drive, logged = fake
     drive([model_call()])
     calls = logged("enforcer.py", wait_for=2)
-    assert sorted((c["jev"] or "", c["tier"] or "") for c in calls) == [("", "typesafe"), ("0", "")]
+    assert sorted((c["jev"] or "", c["tier"] or "") for c in calls) == [("", ""), ("0", "")]
+    drive([model_call(run_id="run-2")], ENFORCER_JEV_TIER="typesafe")
+    calls2 = logged("enforcer.py", wait_for=4)[2:]
+    assert sorted((c["jev"] or "", c["tier"] or "") for c in calls2) == [("", "typesafe"), ("0", "typesafe")]
 
 
 def test_subagents_get_no_menu_and_no_turn_row(fake):
