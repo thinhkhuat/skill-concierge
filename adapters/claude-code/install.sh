@@ -122,11 +122,21 @@ IFS=$'\x1f' read -r INSTALLED INSTALLED_PATH SCOPE PROJECT_PATH <<<"$(_claude_re
 SCOPE="${SCOPE:-user}"
 DEPLOYED="$(_deployed_ver "$INSTALLED_PATH" || true)"; DEPLOYED="${DEPLOYED:-$INSTALLED}"
 
-# Current means the version and the files the MCP server needs; a lost exec bit is repaired below
-# without a CLI call.
+# Current means the version, the MCP launcher, and the same enforcer build this checkout deploys
+# (HEAD for a git checkout, working tree otherwise); a lost exec bit is repaired below without a
+# CLI call.
 _current() {
-  [ "$INSTALLED" = "$VERSION" ] && [ "$DEPLOYED" = "$VERSION" ] && [ -d "$INSTALLED_PATH" ] \
-    && [ -f "$INSTALLED_PATH/bin/skill-search-mcp" ]
+  if ! { [ "$INSTALLED" = "$VERSION" ] && [ "$DEPLOYED" = "$VERSION" ] && [ -d "$INSTALLED_PATH" ] \
+      && [ -f "$INSTALLED_PATH/bin/skill-search-mcp" ]; }; then
+    return 1
+  fi
+  if _is_own_checkout; then
+    git -C "$ROOT" cat-file -e HEAD:hooks/scripts/enforcer.py 2>/dev/null \
+      && git -C "$ROOT" show HEAD:hooks/scripts/enforcer.py 2>/dev/null \
+        | cmp -s - "$INSTALLED_PATH/hooks/scripts/enforcer.py" 2>/dev/null
+  else
+    diff -q "$ROOT/hooks/scripts/enforcer.py" "$INSTALLED_PATH/hooks/scripts/enforcer.py" >/dev/null 2>&1
+  fi
 }
 
 DEST=""

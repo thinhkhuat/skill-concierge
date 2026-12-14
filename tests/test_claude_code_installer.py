@@ -508,6 +508,46 @@ def test_a_lost_exec_bit_is_repaired_without_a_cli_call(tmp_path):
     assert os.access(cache / "bin" / "skill-search-mcp", os.X_OK)
 
 
+def test_same_version_with_stale_enforcer_resyncs_from_checkout(tmp_path):
+    """A same-version cache carrying an older enforcer build must resync from HEAD, not fast-path."""
+    repo = _make_repo(tmp_path, "repo", "2.0.0")
+    home, cache = _seed_home_with_cache(tmp_path, version="2.0.0")
+    shutil.rmtree(cache)
+    shutil.copytree(repo, cache, ignore=shutil.ignore_patterns(".git"))
+    (cache / "hooks" / "scripts" / "enforcer.py").write_text("# stale enforcer build\n")
+
+    r = _run(tmp_path, repo, home, mode="up_to_date_stale")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (cache / "hooks" / "scripts" / "enforcer.py").read_text() == \
+        (repo / "hooks" / "scripts" / "enforcer.py").read_text()
+    assert "enforcer identical to this checkout's: yes" in r.stdout
+    assert "verify: OK" in r.stdout
+
+    before = _registry(home)
+    (tmp_path / "fake-claude.log").write_text("")
+    second = _run(tmp_path, repo, home, mode="up_to_date_current")
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert "Already current" in second.stdout
+    assert _claude_log(tmp_path) == ""
+    assert _registry(home) == before
+
+
+def test_uncommitted_enforcer_edit_in_git_checkout_still_fast_paths(tmp_path):
+    """A git checkout exports HEAD, so an uncommitted enforcer edit must not defeat fast-path."""
+    repo = _make_repo(tmp_path, "repo", "2.0.0")
+    home, cache = _seed_home_with_cache(tmp_path, version="2.0.0")
+    shutil.rmtree(cache)
+    shutil.copytree(repo, cache, ignore=shutil.ignore_patterns(".git"))
+    (repo / "hooks" / "scripts" / "enforcer.py").write_text("# uncommitted edit\n")
+
+    before = _registry(home)
+    r = _run(tmp_path, repo, home, mode="up_to_date_current")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "Already current" in r.stdout
+    assert _claude_log(tmp_path) == ""
+    assert _registry(home) == before
+
+
 def test_only_the_record_read_is_repointed_when_a_project_comes_first(tmp_path):
     repo = _make_repo(tmp_path, "repo", "2.0.0")
     home, cache = _seed_home_with_cache(tmp_path, version="1.9.0")
