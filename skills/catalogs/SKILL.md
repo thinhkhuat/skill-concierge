@@ -45,12 +45,15 @@ becomes a normal installed skill (with the normal per-turn context cost).
    python3 "$CLAUDE_PLUGIN_ROOT/scripts/catalogs.py" remove <alias>
    ```
 
-4. **Promote a proven external skill** into `~/.claude/skills/` (symlink, bare name;
-   refuses on name collision):
+4. **Materialize or promote an external/offloaded skill** (accepts `<alias>:<skill>` or bare `<skill>`, idempotent; targets `~/.claude/skills/`, `--target DIR`, or `--bot <slug>`):
 
    ```bash
+   python3 "$CLAUDE_PLUGIN_ROOT/scripts/catalogs.py" materialize <skill> [--bot <slug>] [--copy] [--json]
+   python3 "$CLAUDE_PLUGIN_ROOT/scripts/catalogs.py" demote <skill> [--bot <slug>] [--json]
    python3 "$CLAUDE_PLUGIN_ROOT/scripts/catalogs.py" promote <alias>:<skill>
    ```
+
+   From MCP, call `materialize_skill(name, bot=..., target_dir=...)` or `get_skill(name, materialize=True)`.
 
 5. **Land the index change now** (otherwise the session-start auto-reindex catches it):
    call the `reindex()` MCP tool, or report to the user that the next session start
@@ -58,9 +61,8 @@ becomes a normal installed skill (with the normal per-turn context cost).
 
 ## Notes
 
-- Config lives at `~/.claude/skill-concierge/catalog-roots.json` (operator-owned
-  durable home; survives plugin updates; env seam `SKILL_CONCIERGE_CATALOG_ROOTS`).
-  Absent file = feature off, byte-identical behavior.
+- Config lives at `~/.claude/skill-concierge/catalog-roots.json` (env seam `SKILL_CONCIERGE_CATALOG_ROOTS`).
+  An adjacent `~/.claude/skills-ondemand/` directory (or `SKILL_ONDEMAND_DIR`) is auto-discovered as `ondemand` unless `SKILL_ONDEMAND_ROOTS=0`.
 - External skills get embeddings, body-derived triggers and flywheel utterances: the
   session-start flywheel run covers each configured catalog after the installed skills, and
   `flywheel.py --generate --catalog <alias>` runs one by hand (ADR-0043).

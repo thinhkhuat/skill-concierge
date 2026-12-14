@@ -68,10 +68,12 @@ LEDGER = LOG_DIR / "skill-invocation-ledger.log"
 # form matches; the single-underscore suffixes below are the ones that actually catch it.
 SEARCH_TOOLS = ("skill-search__search_skills", "skill_search__search_skills",
                 "skill-search/search_skills", "skill_search_search_skills",
-                "skill-search_search_skills")
+                "skill-search_search_skills", "skill-search:search_skills",
+                "skill_search:search_skills")
 GET_TOOLS = ("skill-search__get_skill", "skill_search__get_skill",
              "skill-search/get_skill", "skill_search_get_skill",
-             "skill-search_get_skill")
+             "skill-search_get_skill", "skill-search:get_skill",
+             "skill_search:get_skill")
 # `id` is OpenCode's native skill-tool input key ({"id": "<skill>"}) — the others are the
 # Claude Code Skill tool / command / subagent shapes seen live.
 _NAME_KEYS = ("skill", "command", "name", "skill_name", "subagent_type", "id")

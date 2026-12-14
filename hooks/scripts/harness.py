@@ -20,6 +20,8 @@ _ALIASES = {
     "cline": "cline", "cline-cli": "cline",
     "opencode": "opencode", "open-code": "opencode",
     "hermes": "hermes", "hermes-agent": "hermes", "hermesagent": "hermes",
+    "orca": "orca", "agy": "orca", "antigravity": "orca",
+    "pi": "pi",
 }
 # Install-path markers, first match wins within one path. `.commandcode` matters to doctrine:
 # Command Code runs its SessionStart hooks without SKILL_CONCIERGE_HARNESS (caveats §23).
@@ -29,7 +31,7 @@ _ALIASES = {
 _MARKERS = (("omp", ".omp"), ("codex", ".codex"), ("zcode", ".zcode"),
             ("commandcode", ".commandcode"), ("dsh", ".dsh"), ("dsh", ".ohdsh"),
             ("cline", ".cline"), ("opencode", ".opencode"), ("hermes", ".hermes"),
-            ("claude", ".claude"))
+            ("orca", ".orca"), ("claude", ".claude"))
 
 
 def running_harness(script: str) -> str:

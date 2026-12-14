@@ -2587,6 +2587,38 @@ def check_hermes():
             "fix": None}
 
 
+def check_orca():
+    """Orca bot fleet parity (agy / claude / pi) and Option B embeddinggemma-2:270m lock.
+
+    WARN-only when ~/.orca/bots is absent or a bot config drifts — never fails non-Orca hosts.
+    """
+    try:
+        from skill_search import orca_bots
+    except ImportError as exc:
+        return {"id": "orca", "label": "Orca fleet", "status": WARN,
+                "detail": f"orca_bots module unavailable: {exc}", "fix": None}
+    rep = orca_bots.audit_orca_fleet()
+    if not rep.get("installed"):
+        return {"id": "orca", "label": "Orca fleet", "status": OK,
+                "detail": "no ~/.orca/bots — optional Orca fleet, no action needed", "fix": None}
+    problems = list(rep.get("problems") or [])
+    env_model = str(_MCP_ENV.get("SKILL_EMBED_MODEL", "")).strip()
+    if env_model:
+        ok_m, reason_m = orca_bots.validate_option_b_model(env_model, _MCP_ENV.get("SKILL_VECTOR_SIZE") or None)
+        if not ok_m:
+            problems.append(f"active MCP env: {reason_m}")
+    bots = rep.get("bots") or {}
+    if problems:
+        shown = "; ".join(problems[:4])
+        more = f" (+{len(problems) - 4} more)" if len(problems) > 4 else ""
+        return {"id": "orca", "label": "Orca fleet", "status": WARN,
+                "detail": f"{len(problems)} parity issue(s) across {len(bots)} bot(s): {shown}{more}",
+                "fix": None}
+    return {"id": "orca", "label": "Orca fleet", "status": OK,
+            "detail": f"{len(bots)}/{len(bots)} managed bot(s) aligned (agy/claude/pi + {orca_bots.OPTION_B_MODEL})",
+            "fix": None}
+
+
 KEEPOFF_DURABLE = Path(os.environ.get(
     "SKILL_CONCIERGE_KEEPOFF", Path.home() / ".claude" / "skill-concierge" / "keep-off.json"))
 
@@ -2667,7 +2699,7 @@ CHECKS = [check_python, check_venv, check_engine_freshness, check_running_engine
           check_overrides,
           check_blocklist, check_keepoff, check_findability,
           check_catalogs, check_omp, check_codex, check_commandcode, check_zcode,
-          check_claude_code, check_dsh, check_cline, check_opencode, check_hermes,
+          check_claude_code, check_dsh, check_cline, check_opencode, check_hermes, check_orca,
           check_ledger, check_dup_mcp, check_mcp_enabled]
 
 

@@ -14,16 +14,17 @@ metadata:
 # skill-search
 
 Before tackling this task, call the `search_skills` MCP tool with a short query
-describing the user's goal. It returns ranked skills by semantic relevance.
+describing the user's goal (and pass `bot="<bot-slug>"` inside an Orca bot session for
+role-aware ranking anchored to `embeddinggemma-2:270m`). It returns ranked skills by semantic relevance.
 
 Then:
 1. Read the returned names + descriptions. Each row also carries `origin` (which harness's
    roots hold the copy) and, when present, `disabled_in`. A row whose `disabled_in` names your
    harness is not a hit. Otherwise: a skill your harness lists is invoked by name; one it does not
-   list is loaded with `get_skill(name)` and followed inline.
+   list (such as an offloaded `ondemand:` skill) is loaded with `get_skill(name)` and followed
+   inline, or symlink-promoted into your active shelf with `materialize_skill(name)` (or `get_skill(name, materialize=True)`).
 2. Invoke the genuinely relevant ones by name (e.g. /frontend-design).
-3. Ignore low-score results — do not load skills that aren't relevant.
-4. If a result looks promising but the description is thin, call `get_skill`
-   on it before deciding.
+3. If a result looks promising but the description is thin, call `get_skill` on it before deciding.
+4. For programmatic brief compilation (`owner-lens --mode compile-brief`), run `python3 scripts/recommend_for_brief.py --goal "..." --bot <slug>` to emit deterministic `recommended_skills` and `compile_brief_args` JSON.
 
 Prefer 2-4 high-relevance skills over loading many. Precision keeps context lean.

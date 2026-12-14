@@ -31,11 +31,37 @@ import re
 import sys
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parent.parent
+ENGINE_SRC = ROOT / "vendor" / "skill-search"
+
 CONFIG = Path(os.environ.get(
     "SKILL_CONCIERGE_CATALOG_ROOTS",
     Path.home() / ".claude" / "skill-concierge" / "catalog-roots.json"))
 PROMOTE_DIR = Path(os.environ.get("SKILL_PROMOTE_DIR", Path.home() / ".claude" / "skills"))
 _ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+
+
+def _sd():
+    if str(ENGINE_SRC) not in sys.path:
+        sys.path.insert(0, str(ENGINE_SRC))
+    from skill_search import skills_discovery as sd
+    return sd
+
+
+def _is_blocked(name: str) -> bool:
+    if os.environ.get("SKILL_BLOCKLIST", "1") == "0":
+        return False
+    bp = Path(os.environ.get(
+        "SKILL_CONCIERGE_BLOCKLIST",
+        Path.home() / ".claude" / "skill-concierge" / "blocklist.json"))
+    try:
+        data = json.loads(bp.read_text(encoding="utf-8"))
+        lst = data.get("blocked", []) if isinstance(data, dict) else []
+        entries = frozenset(n for n in lst if isinstance(n, str))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+    bare = name.split(":", 1)[1] if ":" in name else name
+    return name in entries or bare in entries
 
 
 def _load() -> dict:
@@ -89,17 +115,38 @@ def _broken_promotions(cfg: dict) -> list:
     return out
 
 
-def cmd_list(_):
+def cmd_list(args):
     cfg = _load()
     roots = _configured_roots(cfg)
-    if not roots:
+    as_json = bool(getattr(args, "json", False))
+    sd = _sd()
+    sd_roots = sd.catalog_roots()
+    if as_json:
+        payload = {
+            "config": str(CONFIG),
+            "catalogs": {
+                a: {
+                    "path": str(spec["path"]),
+                    "skills_count": _skill_count({"path": str(spec["path"])}),
+                    "include": spec.get("include") or [],
+                    "exclude": spec.get("exclude") or [],
+                    "auto_ondemand": a not in roots,
+                }
+                for a, spec in sorted(sd_roots.items())
+            },
+            "broken_promotions": _broken_promotions(cfg),
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+    if not roots and not sd_roots:
         print("no external catalogs configured "
               f"({CONFIG} absent or empty) — `catalogs.py add <alias> <path>` to register one")
         return 0
-    for alias, spec in sorted(roots.items()):
+    for alias, spec in sorted(sd_roots.items()):
         inc, exc = spec.get("include") or [], spec.get("exclude") or []
         globs = "".join([f"  include={inc}" if inc else "", f"  exclude={exc}" if exc else ""])
-        print(f"{alias:<16} {spec['path']}   skills≈{_skill_count(spec)}{globs}")
+        tag = "  [auto-ondemand]" if alias not in roots else ""
+        print(f"{alias:<16} {spec['path']}   skills≈{_skill_count({'path': str(spec['path'])})}{globs}{tag}")
     broken = _broken_promotions(cfg)
     if broken:
         print("\nBROKEN promotions (symlink into a catalog that no longer resolves):")
@@ -176,6 +223,54 @@ def cmd_promote(args):
     return 0
 
 
+def cmd_materialize(args):
+    sd = _sd()
+    sd.CATALOG_ROOTS_PATH = CONFIG
+    sd.PERSONAL_ROOT = PROMOTE_DIR
+    name = str(args.skill).lstrip("/")
+    if _is_blocked(name):
+        res = {"status": "error", "error": f"skill '{name}' is on the blocklist"}
+        print(json.dumps(res) if args.json else res["error"], file=sys.stdout if args.json else sys.stderr)
+        return 1
+    resolved = sd.resolve_catalog_skill(name)
+    if resolved.get("status") == "ok" and _is_blocked(resolved["name"]):
+        res = {"status": "error", "error": f"skill '{resolved['name']}' is on the blocklist"}
+        print(json.dumps(res) if args.json else res["error"], file=sys.stdout if args.json else sys.stderr)
+        return 1
+    mode = "copy" if getattr(args, "copy", False) else "symlink"
+    res = sd.materialize_catalog_skill(
+        name,
+        target_dir=getattr(args, "target", None),
+        bot=getattr(args, "bot", None),
+        mode=mode,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+    elif res.get("status") in ("materialized", "already_materialized"):
+        print(f"{res['status']}: {res['name']} -> {res['target']} ({res['mode']})")
+    else:
+        print(res.get("error", "materialize failed"), file=sys.stderr)
+    return 0 if res.get("status") in ("materialized", "already_materialized") else 1
+
+
+def cmd_demote(args):
+    sd = _sd()
+    sd.CATALOG_ROOTS_PATH = CONFIG
+    sd.PERSONAL_ROOT = PROMOTE_DIR
+    res = sd.dematerialize_catalog_skill(
+        args.skill,
+        target_dir=getattr(args, "target", None),
+        bot=getattr(args, "bot", None),
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+    elif res.get("status") == "demoted":
+        print(f"demoted: {res['skill']} (removed: {', '.join(res['removed'])})")
+    else:
+        print(res.get("error", "demote failed"), file=sys.stderr)
+    return 0 if res.get("status") == "demoted" else 1
+
+
 def cmd_selftest(_):
     import tempfile
     global CONFIG, PROMOTE_DIR
@@ -221,7 +316,8 @@ def main():
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--selftest", action="store_true")
     sub = ap.add_subparsers(dest="cmd")
-    sub.add_parser("list")
+    p_ls = sub.add_parser("list")
+    p_ls.add_argument("--json", action="store_true")
     p_add = sub.add_parser("add")
     p_add.add_argument("alias")
     p_add.add_argument("path")
@@ -231,11 +327,23 @@ def main():
     p_rm.add_argument("alias")
     p_pr = sub.add_parser("promote")
     p_pr.add_argument("skill")
+    p_mat = sub.add_parser("materialize")
+    p_mat.add_argument("skill")
+    p_mat.add_argument("--bot", default=None)
+    p_mat.add_argument("--target", default=None)
+    p_mat.add_argument("--copy", action="store_true")
+    p_mat.add_argument("--json", action="store_true")
+    p_dem = sub.add_parser("demote")
+    p_dem.add_argument("skill")
+    p_dem.add_argument("--bot", default=None)
+    p_dem.add_argument("--target", default=None)
+    p_dem.add_argument("--json", action="store_true")
     args = ap.parse_args()
     if args.selftest:
         return cmd_selftest(args)
     return {"list": cmd_list, "add": cmd_add, "remove": cmd_remove,
-            "promote": cmd_promote, None: cmd_list}[args.cmd](args)
+            "promote": cmd_promote, "materialize": cmd_materialize,
+            "demote": cmd_demote, None: cmd_list}[args.cmd](args)
 
 
 if __name__ == "__main__":

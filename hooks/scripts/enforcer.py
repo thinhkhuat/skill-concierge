@@ -269,7 +269,7 @@ _AGENTS_SKILLS = Path.home() / ".agents" / "skills"
 
 
 _HARNESS_ORDER = ("claude", "codex", "commandcode", "omp", "zcode", "dsh", "cline",
-                  "opencode", "hermes")
+                  "opencode", "hermes", "orca", "pi")
 
 
 def _scope_harness(scope: str) -> str:
@@ -356,7 +356,7 @@ def _foreign_scopes() -> tuple:
                 "omp-personal", "omp-managed", "omp-plugin",
                 "zcode-personal", "zcode-plugin",
                 "dsh-personal", "cline-personal", "opencode-personal",
-                "hermes-personal", "hermes-plugin",
+                "hermes-personal", "hermes-plugin", "orca-personal",
                 "claude-synced")
         return base if _commandcode_shares_personal_shelf() else base + ("personal",)
     if RUNNING_HARNESS == "codex":
@@ -364,18 +364,18 @@ def _foreign_scopes() -> tuple:
                 "omp-personal", "omp-managed", "omp-plugin",
                 "zcode-personal", "zcode-plugin",
                 "dsh-personal", "cline-personal", "opencode-personal",
-                "hermes-personal", "hermes-plugin",
+                "hermes-personal", "hermes-plugin", "orca-personal",
                 "claude-synced")
     if RUNNING_HARNESS == "omp":
         return ("codex-plugin", "commandcode-personal", "zcode-personal", "zcode-plugin",
                 "dsh-personal", "cline-personal", "opencode-personal",
-                "hermes-personal", "hermes-plugin",
+                "hermes-personal", "hermes-plugin", "orca-personal",
                 "claude-synced")
     if RUNNING_HARNESS == "zcode":
         base = ("plugin", "codex-plugin", "codex-personal", "commandcode-personal",
                 "omp-personal", "omp-managed", "omp-plugin",
                 "dsh-personal", "cline-personal", "opencode-personal",
-                "hermes-personal", "hermes-plugin",
+                "hermes-personal", "hermes-plugin", "orca-personal",
                 "claude-synced")
         return base if _agents_shares_personal_shelf() else base + ("personal",)
     if RUNNING_HARNESS == "dsh":
@@ -388,7 +388,7 @@ def _foreign_scopes() -> tuple:
                 "omp-personal", "omp-managed", "omp-plugin",
                 "zcode-personal", "zcode-plugin", "cline-personal",
                 "opencode-personal",
-                "hermes-personal", "hermes-plugin",
+                "hermes-personal", "hermes-plugin", "orca-personal",
                 "claude-synced")
         return base if _agents_shares_personal_shelf() else base + ("personal",)
     if RUNNING_HARNESS == "cline":
@@ -401,7 +401,7 @@ def _foreign_scopes() -> tuple:
                 "omp-personal", "omp-managed", "omp-plugin",
                 "zcode-personal", "zcode-plugin", "dsh-personal",
                 "opencode-personal",
-                "hermes-personal", "hermes-plugin",
+                "hermes-personal", "hermes-plugin", "orca-personal",
                 "claude-synced")
         return base if _agents_shares_personal_shelf() else base + ("personal",)
     if RUNNING_HARNESS == "opencode":
@@ -415,7 +415,7 @@ def _foreign_scopes() -> tuple:
                 "commandcode-personal",
                 "omp-personal", "omp-managed", "omp-plugin",
                 "zcode-personal", "zcode-plugin", "dsh-personal", "cline-personal",
-                "hermes-personal", "hermes-plugin",
+                "hermes-personal", "hermes-plugin", "orca-personal",
                 "claude-synced")
     if RUNNING_HARNESS == "hermes":
         # Hermes Agent (ADR-0100) resolves skills through its own profile shelf
@@ -429,13 +429,22 @@ def _foreign_scopes() -> tuple:
                 "commandcode-personal",
                 "omp-personal", "omp-managed", "omp-plugin",
                 "zcode-personal", "zcode-plugin", "dsh-personal", "cline-personal",
-                "opencode-personal", "claude-synced")
+                "opencode-personal", "orca-personal", "claude-synced")
         return base if _hermes_shares_personal_shelf() else base + ("personal",)
+    if RUNNING_HARNESS in ("orca", "pi"):
+        # Orca bots (agy / claude / pi) read ~/.claude/skills via bot .agents/skills links,
+        # plus orca-personal / orca-project roots.
+        return ("plugin", "codex-personal", "codex-plugin",
+                "commandcode-personal",
+                "omp-personal", "omp-managed", "omp-plugin",
+                "zcode-personal", "zcode-plugin", "dsh-personal", "cline-personal",
+                "opencode-personal", "hermes-personal", "hermes-plugin",
+                "claude-synced")
     return ("codex-plugin", "codex-personal", "commandcode-personal",
             "omp-personal", "omp-managed", "omp-plugin",
             "zcode-personal", "zcode-plugin",
             "dsh-personal", "cline-personal", "opencode-personal",
-            "hermes-personal", "hermes-plugin")
+            "hermes-personal", "hermes-plugin", "orca-personal")
 
 FOREIGN_SCOPES = _foreign_scopes()
 
@@ -718,6 +727,13 @@ def _invocable_twin(name: str) -> bool:
         return (_has_skill_md(name, (_HERMES_PERSONAL_ROOT, _HERMES_PROJECT_ROOT,
                                      Path.cwd() / ".agents" / "skills", _AGENTS_SKILLS))
                 or _hermes_plugin_skill(name))
+    if RUNNING_HARNESS in ("orca", "pi"):
+        return _has_skill_md(name, (Path.cwd() / ".agents" / "skills",
+                                    Path.cwd() / ".claude" / "skills",
+                                    Path.cwd() / ".pi" / "skills",
+                                    Path.cwd() / "skills",
+                                    Path.home() / ".claude" / "skills",
+                                    _AGENTS_SKILLS))
     if RUNNING_HARNESS not in ("claude", "omp") or not INVOCABLE_PLUGIN_IDS or ":" not in name:
         return False
     return name.split(":", 1)[0] in INVOCABLE_PLUGIN_IDS
@@ -1155,6 +1171,11 @@ def _visible_sidecar_names() -> dict:
         scopes += ["omp-personal", "omp-managed", "omp-plugin"]
         if cwd is not None:
             scopes.append(f"omp-project:{cwd / '.omp' / 'skills'}")
+    if os.environ.get("SKILL_ORCA_ROOTS", "1") != "0":
+        scopes += ["orca-personal"]
+        if cwd is not None:
+            scopes += [f"orca-project:{cwd / '.agents' / 'skills'}",
+                       f"orca-project:{cwd / '.pi' / 'skills'}"]
     if RUNNING_HARNESS == "claude":   # account-synced skills chain only where Claude Code loads them
         scopes.append("claude-synced")
     for scope in scopes:
@@ -2731,10 +2752,11 @@ def _scope_is_foreign(scope: str) -> bool:
     if not PROJECT_ISOLATION or fam in ("project", "catalog"):
         return False
     if path.rstrip("/").endswith("/.agents/skills"):
-        # The .agents convention root (indexed under zcode-project) is read by ZCode, OMP, Codex,
-        # DSH, Cline and OpenCode (a documented compatibility source there); Claude Code reads
-        # only .claude/skills. Command Code: unverified -> keep.
+        # The .agents convention root (indexed under zcode-project or orca-project) is read by ZCode,
+        # OMP, Codex, DSH, Cline, OpenCode, Orca and Pi; Claude Code reads only .claude/skills.
         return RUNNING_HARNESS == "claude"
+    if fam == "orca-project":
+        return RUNNING_HARNESS not in ("orca", "pi")
     return fam.rsplit("-", 1)[0] + "-personal" in FOREIGN_SCOPES
 
 

@@ -787,3 +787,9 @@ plugin-level customization layer and these engine patches.
   the exception's message and re-raises the same exception, so `collection_info`'s 404 branch and
   every other caller see the same type and code. Covered by `tests/test_store_errors.py`. Not
   upstream: re-apply on re-vendor.
+
+- **On-demand catalog materialization + Orca bot parity (`skills_discovery.py`, `orca_bots.py`, `server.py`, 2026-12-15):**
+  - `skills_discovery.py` auto-discovers `~/.claude/skills-ondemand` (`SKILL_ONDEMAND_ROOTS`, `SKILL_ONDEMAND_DIR`) alongside `~/.claude/skills/`, indexes Orca bot shelves (`SKILL_ORCA_ROOTS`: `orca-personal`, `orca-project:<dir>`), and provides `resolve_catalog_skill`, `materialize_catalog_skill`, and `dematerialize_catalog_skill` for atomic symlink materialization into personal or bot shelves.
+  - `orca_bots.py` enforces strict Option B (`embeddinggemma-2:270m`, 768-dim — rejecting Qwen/BGE), reads `bot-profiles.json` + per-bot `.agents/skills`, audits `antigravity` / `claude` / `pi` fleet wiring (`audit_orca_fleet`), and applies deterministic role boosts (`apply_bot_role_ranking`).
+  - `server.py` adds `bot: str | None` role ranking & Option B metadata to `search_skills`, `materialize` / `target_dir` / `bot` params to `get_skill`, and the `@mcp.tool() def materialize_skill(...)` tool.
+  Covered by `tests/test_ondemand_materialization.py` and `tests/test_orca_parity.py`. Not upstream: re-apply on re-vendor.

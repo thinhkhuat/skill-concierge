@@ -279,6 +279,22 @@ def _harness_adapt(doctrine: str) -> str:
             "/skill-concierge:skill-search",
             "/skill-search"
         )
+    if harness == "orca":
+        return _drop_duplicate_or_line(doctrine.replace(
+            "mcp__plugin_skill-concierge_skill-search__search_skills",
+            "bot-mcps_skill-search__search_skills"
+        ).replace(
+            "/skill-concierge:skill-search",
+            "/skill-search"
+        ))
+    if harness == "pi":
+        return _drop_duplicate_or_line(doctrine.replace(
+            "mcp__plugin_skill-concierge_skill-search__search_skills",
+            "skill-search:search_skills"
+        ).replace(
+            "/skill-concierge:skill-search",
+            "/skill-search"
+        ))
     return doctrine
 
 

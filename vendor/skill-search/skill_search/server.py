@@ -60,6 +60,7 @@ import requests
 from skill_search import skills_discovery as sd
 from skill_search.skills_discovery import discover_skills
 from skill_search import ports
+from skill_search import orca_bots
 
 
 # ---------------------------------------------------------------------------
@@ -1361,7 +1362,7 @@ def _indexed_names() -> set[str]:
 _ORIGIN_HEADS = {"personal": "claude", "plugin": "claude", "project": "claude",
                  "codex": "codex", "commandcode": "commandcode", "omp": "omp", "zcode": "zcode",
                  "dsh": "dsh", "cline": "cline", "opencode": "opencode",
-                 "hermes": "hermes"}
+                 "hermes": "hermes", "orca": "orca", "pi": "pi"}
 ROW_NOTE = ("origin = which harness's skill roots hold the indexed copy. Invoke a hit by name only "
             "if your harness lists it; otherwise load it with get_skill(name) and follow its "
             "SKILL.md inline — unless disabled_in names your harness or your harness has it "
@@ -1507,7 +1508,8 @@ def _consult_tier_rows(group_lists: list, n: int, rrf: bool) -> list:
 
 
 @mcp.tool()
-def search_skills(query: str, extra_queries: list[str] | None = None) -> str:
+def search_skills(query: str, extra_queries: list[str] | None = None,
+                  bot: str | None = None) -> str:
     """Find skills relevant to a task by SEMANTIC match over full descriptions.
     Returns ranked {name, description, score, origin, disabled_in?} plus one `note`:
     invoke a hit by the name your harness lists; a hit it does not list is loaded
@@ -1518,6 +1520,9 @@ def search_skills(query: str, extra_queries: list[str] | None = None) -> str:
     embeds every phrasing and scores each skill by its single best-matching
     phrasing across all of them (MAX-pool over the query union), so a skill a
     single phrasing would bury still surfaces.
+
+    Optional `bot` (e.g. `"r-d"`, `"builder"`, `"butler"`) enables Orca per-bot
+    role-aware ranking using that bot's role profile and installed skills.
 
     Complement rule: an installed row is placed ahead of an external row only when its score
     is within EXTERNAL_MARGIN of that external's; a clearly better external (by more
@@ -1530,6 +1535,15 @@ def search_skills(query: str, extra_queries: list[str] | None = None) -> str:
     if not queries:
         return json.dumps({"error": "query must carry at least one non-empty phrasing "
                                     "(intent + domain terms)"})
+    active_bot = orca_bots.infer_bot(bot)
+    if active_bot and (
+        os.environ.get("SKILL_ORCA_STRICT_OPTION_B", "0") == "1"
+        or os.environ.get("SKILL_CONCIERGE_HARNESS", "").strip().lower() in ("orca", "agy", "antigravity", "pi")
+    ):
+        ok_m, msg_m = orca_bots.validate_option_b_model(EMBED_MODEL)
+        if not ok_m:
+            return json.dumps({"error": f"Orca Option B embedding policy violation: {msg_m}"})
+    fetch_k = max(TOP_K * 3, 18) if active_bot else TOP_K
     vectors = embed_queries(queries)
     if _search_complement_on():
         # Complement rule: a SEPARATE installed-only query alongside the external-only one
@@ -1537,27 +1551,37 @@ def search_skills(query: str, extra_queries: list[str] | None = None) -> str:
         # a single query could fill with externals before the installed top is even
         # seen. Each tier is fused on its own via _fuse_ranked, then arranged.
         installed_lists = [_qdrant.query_groups(COLLECTION, qv, group_by="name",
-                                                limit=TOP_K, filter=_installed_only_filter())
+                                                limit=fetch_k, filter=_installed_only_filter())
                            for qv in vectors]
         external_lists = [_qdrant.query_groups(COLLECTION, qv, group_by="name",
-                                               limit=TOP_K, filter=_external_only_filter())
+                                               limit=fetch_k, filter=_external_only_filter())
                           for qv in vectors]
-        installed_rows = _fuse_ranked(installed_lists, TOP_K)
-        external_rows = _fuse_ranked(external_lists, TOP_K)
-        rows = _arrange_tiers(installed_rows, external_rows, TOP_K)
+        installed_rows = _fuse_ranked(installed_lists, fetch_k)
+        external_rows = _fuse_ranked(external_lists, fetch_k)
+        rows = _arrange_tiers(installed_rows, external_rows, fetch_k)
     else:
         scope_filter = _scope_filter()
         group_lists = [
-            _qdrant.query_groups(COLLECTION, qv, group_by="name", limit=TOP_K, filter=scope_filter)
+            _qdrant.query_groups(COLLECTION, qv, group_by="name", limit=fetch_k, filter=scope_filter)
             for qv in vectors
         ]
-        rows = _fuse_ranked(group_lists, TOP_K)
+        rows = _fuse_ranked(group_lists, fetch_k)
     rows = [r for r in rows if not _blocked(r.get("name", ""))]
+    bot_ctx = None
+    if active_bot:
+        bot_ctx = orca_bots.load_bot_context(active_bot)
+        rows = orca_bots.apply_bot_role_ranking(rows, active_bot)[:TOP_K]
     out = {"query": query, "results": rows}
     if rows and _row_origin_on():
         out["note"] = ROW_NOTE
     if len(queries) > 1:
         out["queries"] = queries
+    if bot_ctx:
+        out["bot"] = active_bot
+        out["bot_profile"] = bot_ctx["profile"]
+        out["bot_runtime"] = bot_ctx["runtime"]
+        out["embed_model"] = EMBED_MODEL
+        out["option_b_compliant"] = orca_bots.validate_option_b_model(EMBED_MODEL)[0]
     # Surface index drift in-band so dark/stale skills don't fail silently.
     warning = _staleness_warning()
     if warning:
@@ -1660,13 +1684,15 @@ def consult_candidates(queries: list[str], top_n: int = 20) -> str:
 _FRONTMATTER_BLOCK = re.compile(r"---\r?\n.*?\r?\n---[ \t]*\r?\n", re.DOTALL)
 
 
-def _text_with_folder(path: str) -> str:
+def _text_with_folder(path: str, materialized_note: str | None = None) -> str:
     """The SKILL.md text with one line, after its frontmatter, naming the skill's folder:
     a caller that reads the body instead of invoking the skill has no other way to resolve
     the files bundled beside it."""
     text = Path(path).read_text(encoding="utf-8")
     note = (f"> Skill folder: `{Path(path).parent}`. Relative paths in this skill (`scripts/…`, "
             "`references/…`), `${CLAUDE_SKILL_DIR}` and `$SKILL_DIR` mean this folder.\n")
+    if materialized_note:
+        note += f"> Materialized: {materialized_note}\n"
     head = _FRONTMATTER_BLOCK.match(text)
     cut = head.end() if head else 0
     return f"{text[:cut]}\n{note}\n{text[cut:]}"
@@ -1678,11 +1704,24 @@ def _blocked_error(name: str) -> str:
                                  "python3 scripts/blocklist.py remove " + name})
 
 
+def _maybe_materialize(name: str, materialize: bool, target_dir: str | None = None,
+                       bot: str | None = None) -> str | None:
+    if not materialize:
+        return None
+    res = sd.materialize_catalog_skill(name, target_dir=target_dir, bot=bot)
+    if res.get("status") in ("materialized", "already_materialized"):
+        return f"{res['status']} at `{res['target']}`"
+    return None
+
+
 @mcp.tool()
-def get_skill(name: str) -> str:
+def get_skill(name: str, materialize: bool = False, target_dir: str | None = None,
+              bot: str | None = None) -> str:
     """Return the full SKILL.md text for a named skill (explicit deep pull). The text
     names the skill's folder, where its bundled files live. A bare name also finds an
-    external-catalogue skill (`demo` -> `<alias>:demo`) when no skill has that exact name."""
+    external-catalogue skill (`demo` -> `<alias>:demo`) when no skill has that exact name.
+    Pass `materialize=True` (with optional `bot` or `target_dir`) to symlink an external/
+    offloaded skill on demand into ~/.claude/skills/ or an Orca bot."""
     name = name.lstrip("/")
     if _blocked(name):   # ADR-0046: a disabled skill serves no body — search-filter + this
         return _blocked_error(name)
@@ -1691,16 +1730,20 @@ def get_skill(name: str) -> str:
     try:
         recs = _qdrant.retrieve(COLLECTION, [_point_id(name)])
         if recs:
-            path = (recs[0].get("payload") or {}).get("path")
+            pl = recs[0].get("payload") or {}
+            path = pl.get("path")
             if path and Path(path).exists():
-                return _text_with_folder(path)
+                mat_note = _maybe_materialize(pl.get("name") or name, materialize,
+                                              target_dir=target_dir, bot=bot)
+                return _text_with_folder(path, materialized_note=mat_note)
     except Exception:
         pass
     # Fallback: added since last reindex / index unavailable -> walk disk once.
     skills = discover_skills()
     for s in skills:
         if s["name"] == name:
-            return _text_with_folder(s["path"])
+            mat_note = _maybe_materialize(s["name"], materialize, target_dir=target_dir, bot=bot)
+            return _text_with_folder(s["path"], materialized_note=mat_note)
     # A skill moved into a catalogue is now `<alias>:<name>`; callers still hold the bare name.
     moved = [] if ":" in name else [
         s for s in skills if str(s.get("scope", "")).startswith("catalog:")
@@ -1711,8 +1754,24 @@ def get_skill(name: str) -> str:
     if moved:
         if _blocked(moved[0]["name"]):
             return _blocked_error(moved[0]["name"])
-        return _text_with_folder(moved[0]["path"])
+        mat_note = _maybe_materialize(moved[0]["name"], materialize, target_dir=target_dir, bot=bot)
+        return _text_with_folder(moved[0]["path"], materialized_note=mat_note)
     return json.dumps({"error": f"skill '{name}' not found"})
+
+
+@mcp.tool()
+def materialize_skill(name: str, target_dir: str | None = None, bot: str | None = None,
+                      mode: str = "symlink") -> str:
+    """Materialize an external-catalog / offloaded skill (e.g. `ondemand:foo` or bare `foo`)
+    into ~/.claude/skills/, `target_dir`, or an Orca bot (`bot="r-d"`)."""
+    name = name.lstrip("/")
+    if _blocked(name):
+        return _blocked_error(name)
+    resolved = sd.resolve_catalog_skill(name)
+    if resolved.get("status") == "ok" and _blocked(resolved["name"]):
+        return _blocked_error(resolved["name"])
+    res = sd.materialize_catalog_skill(name, target_dir=target_dir, bot=bot, mode=mode)
+    return json.dumps(res, indent=2)
 
 
 @mcp.tool()

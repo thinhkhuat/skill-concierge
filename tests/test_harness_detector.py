@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 HOOKS = ROOT / "hooks" / "scripts"
 KEYS = ("SKILL_CONCIERGE_HARNESS", "OMPCODE", "ZCODE_PLUGIN_ROOT", "DSH_SHELL", "CLAUDE_PLUGIN_ROOT",
         "CODEX_HOME")
-RENDERINGS = ("claude", "omp", "codex", "commandcode", "dsh", "cline", "opencode")
+RENDERINGS = ("claude", "omp", "codex", "commandcode", "dsh", "cline", "opencode", "orca", "pi")
 
 TABLE = [
     ('none', {}, None, None, 'claude', 'claude', None),
@@ -108,6 +108,11 @@ TABLE = [
     ('ompcode+cpr-dsh', {'OMPCODE': '1', 'CLAUDE_PLUGIN_ROOT': '/nx/.dsh/plugins/cache/sc'}, None, None, 'omp', 'omp', None),  # main: ledger dsh
     ('payload-omp+dsh-shell', {'DSH_SHELL': '1'}, None, 'omp', 'dsh', 'dsh', 'omp'),
     ('payload-zcode+explicit-omp', {'SKILL_CONCIERGE_HARNESS': 'omp'}, None, 'zcode', 'omp', 'omp', 'zcode'),
+    ('explicit[orca]', {'SKILL_CONCIERGE_HARNESS': 'orca'}, None, None, 'orca', 'orca', 'orca'),
+    ('explicit[agy]', {'SKILL_CONCIERGE_HARNESS': 'agy'}, None, None, 'orca', 'orca', 'agy'),
+    ('explicit[pi]', {'SKILL_CONCIERGE_HARNESS': 'pi'}, None, None, 'pi', 'pi', 'pi'),
+    ('cpr[.orca]', {'CLAUDE_PLUGIN_ROOT': '/nx/.orca/bots/r-d/hook.py'}, None, None, 'orca', 'orca', None),
+    ('file[.orca]', {}, '.orca', None, 'orca', 'orca', None),
 ]
 
 

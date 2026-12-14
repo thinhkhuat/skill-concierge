@@ -196,6 +196,14 @@ SYNCED_ROOT = PERSONAL_ROOT / "synced"
 SYNCED_NAMESPACE = "anthropic-skills"
 _SYNCED_META: dict = {}
 
+# Orca bot skill roots (agy / claude / pi parity): when running inside an Orca bot dir
+# (or with SKILL_ORCA_ROOTS=1), <cwd>/.agents/skills, <cwd>/.pi/skills, and bot-local
+# <cwd>/skills (only when bot.json exists beside it) are indexed under `orca-project:<root>`.
+ORCA_ROOTS = os.environ.get("SKILL_ORCA_ROOTS", "1") != "0"
+ORCA_AGENTS_PROJECT_ROOT = Path.cwd() / ".agents" / "skills"
+ORCA_PI_PROJECT_ROOT = Path.cwd() / ".pi" / "skills"
+ORCA_BOT_SKILLS_ROOT = Path.cwd() / "skills"
+
 SKILL_DIRS = [PERSONAL_ROOT, PROJECT_ROOT] + (
     [CODEX_PERSONAL_ROOT, CODEX_PROJECT_ROOT] if CODEX_ROOTS else []
 ) + (
@@ -212,6 +220,11 @@ SKILL_DIRS = [PERSONAL_ROOT, PROJECT_ROOT] + (
     [OPENCODE_PERSONAL_ROOT, OPENCODE_PROJECT_ROOT, OPENCODE_CONCIERGE_ROOT] if OPENCODE_ROOTS else []
 ) + (
     [HERMES_PERSONAL_ROOT, HERMES_PROJECT_ROOT] if HERMES_ROOTS else []
+) + (
+    ([ORCA_PI_PROJECT_ROOT]
+     + ([ORCA_AGENTS_PROJECT_ROOT] if not ZCODE_ROOTS else [])
+     + ([ORCA_BOT_SKILLS_ROOT] if (Path.cwd() / "bot.json").is_file() else []))
+    if ORCA_ROOTS else []
 )
 # Plugin-bundled skills. Scope to the *cache* (the installed/active copies Claude
 # Code actually loads), NOT ~/.claude/plugins/marketplaces/** — that holds catalog
@@ -270,7 +283,32 @@ CLAUDE_PROJECTS_FILE = Path(os.environ.get(
 CATALOG_ROOTS_PATH = Path(os.environ.get(
     "SKILL_CONCIERGE_CATALOG_ROOTS",
     Path.home() / ".claude" / "skill-concierge" / "catalog-roots.json"))
+ONDEMAND_ROOTS = os.environ.get("SKILL_ONDEMAND_ROOTS", "1") != "0"
+ONDEMAND_DIR = os.environ.get("SKILL_ONDEMAND_DIR", "")
 _ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+
+
+def ondemand_root() -> Path:
+    """Default external directory for offloaded skills alongside ~/.claude/skills/."""
+    if ONDEMAND_DIR and str(ONDEMAND_DIR).strip():
+        return Path(os.path.expanduser(os.path.expandvars(str(ONDEMAND_DIR))))
+    return PERSONAL_ROOT.with_name("skills-ondemand")
+
+
+def _auto_ondemand_alias(out: dict) -> str | None:
+    if not ONDEMAND_ROOTS:
+        return None
+    od = ondemand_root()
+    if not od.is_dir():
+        return None
+    real_od = os.path.realpath(od)
+    for spec in out.values():
+        try:
+            if os.path.realpath(spec["path"]) == real_od:
+                return None
+        except OSError:
+            continue
+    return "ondemand" if "ondemand" not in out else "ondemand-local"
 
 
 def catalog_roots() -> dict:
@@ -278,30 +316,194 @@ def catalog_roots() -> dict:
     fail-open to {}. A malformed entry is skipped with a warning, never fatal:
     catalog config must not dark the installed catalogue."""
     cfg = _read_json(CATALOG_ROOTS_PATH)
-    if not isinstance(cfg, dict):
-        return {}
     out: dict = {}
-    for alias, spec in cfg.items():
-        if not isinstance(alias, str) or alias.startswith("_"):
-            continue
-        if not _ALIAS_RE.match(alias):
-            log.warning("catalog-roots: alias %r invalid (want [a-z0-9][a-z0-9_-]*) — skipped", alias)
-            continue
-        if isinstance(spec, str):
-            spec = {"path": spec}
-        if not isinstance(spec, dict) or not spec.get("path"):
-            log.warning("catalog-roots: entry %r has no path — skipped", alias)
-            continue
-        p = Path(os.path.expanduser(str(spec["path"])))
-        if not p.is_dir():
-            log.warning("catalog-roots: %r path %s is not a directory — skipped", alias, p)
-            continue
-        out[alias] = {
-            "path": p,
-            "include": [g for g in (spec.get("include") or []) if isinstance(g, str)],
-            "exclude": [g for g in (spec.get("exclude") or []) if isinstance(g, str)],
-        }
+    if isinstance(cfg, dict):
+        for alias, spec in cfg.items():
+            if not isinstance(alias, str) or alias.startswith("_"):
+                continue
+            if not _ALIAS_RE.match(alias):
+                log.warning("catalog-roots: alias %r invalid (want [a-z0-9][a-z0-9_-]*) — skipped", alias)
+                continue
+            if isinstance(spec, str):
+                spec = {"path": spec}
+            if not isinstance(spec, dict) or not spec.get("path"):
+                log.warning("catalog-roots: entry %r has no path — skipped", alias)
+                continue
+            p = Path(os.path.expanduser(str(spec["path"])))
+            if not p.is_dir():
+                log.warning("catalog-roots: %r path %s is not a directory — skipped", alias, p)
+                continue
+            out[alias] = {
+                "path": p,
+                "include": [g for g in (spec.get("include") or []) if isinstance(g, str)],
+                "exclude": [g for g in (spec.get("exclude") or []) if isinstance(g, str)],
+            }
+    auto_alias = _auto_ondemand_alias(out)
+    if auto_alias:
+        out[auto_alias] = {"path": ondemand_root(), "include": [], "exclude": []}
     return out
+
+
+def _safe_skill_dirname(name: str) -> bool:
+    return bool(name) and name not in (".", "..") and "/" not in name and "\\" not in name and os.sep not in name
+
+
+def resolve_catalog_skill(name: str) -> dict:
+    """Resolve `<alias>:<name>` or bare `<name>` across configured/ondemand catalog roots."""
+    raw = str(name or "").strip().lstrip("/")
+    if not raw:
+        return {"status": "not_found", "error": "empty skill name"}
+    roots = catalog_roots()
+    if ":" in raw:
+        alias, skill_name = raw.split(":", 1)
+        if not _safe_skill_dirname(skill_name):
+            return {"status": "invalid", "error": f"invalid skill name {skill_name!r} (bare directory name only)"}
+        spec = roots.get(alias)
+        if not spec:
+            return {"status": "not_found", "error": f"no catalog {alias!r} configured"}
+        cand = Path(os.path.expanduser(str(spec["path"]))) / skill_name
+        if _catalog_dir_admitted(skill_name, spec) and (cand / "SKILL.md").is_file():
+            return {"status": "ok", "alias": alias, "name": f"{alias}:{skill_name}",
+                    "skill": skill_name, "path": str(cand / "SKILL.md"), "dir": str(cand)}
+        return {"status": "not_found", "error": f"no skill at {cand}"}
+
+    if not _safe_skill_dirname(raw):
+        return {"status": "invalid", "error": f"invalid skill name {raw!r} (bare directory name only)"}
+    hits = []
+    for alias, spec in sorted(roots.items()):
+        cand = Path(os.path.expanduser(str(spec["path"]))) / raw
+        if _catalog_dir_admitted(raw, spec) and (cand / "SKILL.md").is_file():
+            hits.append({"alias": alias, "name": f"{alias}:{raw}", "skill": raw,
+                         "path": str(cand / "SKILL.md"), "dir": str(cand)})
+    if len(hits) > 1:
+        names = ", ".join(h["name"] for h in hits)
+        return {"status": "ambiguous", "candidates": [h["name"] for h in hits],
+                "error": f"skill '{raw}' is in more than one catalogue; specify one of: {names}"}
+    if hits:
+        return {"status": "ok", **hits[0]}
+    return {"status": "not_found", "error": f"skill '{raw}' not found in external catalogs"}
+
+
+def _materialization_targets(target_dir=None, bot=None, bots_root=None) -> tuple[list[Path], str | None]:
+    """Return (destination_roots, error_msg) for materializing an external-catalog skill."""
+    if bot is not None and str(bot).strip():
+        bot_slug = str(bot).strip()
+        if not _ALIAS_RE.match(bot_slug):
+            return [], f"invalid bot name {bot_slug!r}"
+        b_root = Path(os.path.expanduser(str(
+            bots_root or os.environ.get("SKILL_ORCA_BOTS_DIR", str(Path.home() / ".orca" / "bots"))
+        )))
+        bot_dir = b_root / bot_slug
+        if not bot_dir.is_dir():
+            return [], f"Orca bot directory not found: {bot_dir}"
+        targets = [bot_dir / ".agents" / "skills"]
+        claude_dir = bot_dir / ".claude" / "skills"
+        if claude_dir.is_dir() and not claude_dir.is_symlink():
+            targets.append(claude_dir)
+        return targets, None
+    if target_dir is not None and str(target_dir).strip():
+        return [Path(os.path.expanduser(os.path.expandvars(str(target_dir))))], None
+    promote = os.environ.get("SKILL_PROMOTE_DIR", "")
+    return [Path(os.path.expanduser(promote)) if promote else PERSONAL_ROOT], None
+
+
+def materialize_catalog_skill(
+    name: str,
+    target_dir=None,
+    bot=None,
+    mode: str = "symlink",
+    bots_root=None,
+) -> dict:
+    """Materialize an external-catalog / offloaded skill into ~/.claude/skills/ or an Orca bot."""
+    if mode not in ("symlink", "copy"):
+        return {"status": "error", "error": f"invalid mode {mode!r} (want symlink or copy)"}
+    resolved = resolve_catalog_skill(name)
+    if resolved.get("status") != "ok":
+        return {"status": "error", **resolved}
+    targets, err = _materialization_targets(target_dir=target_dir, bot=bot, bots_root=bots_root)
+    if err:
+        return {"status": "error", "error": err}
+
+    src = Path(resolved["dir"])
+    skill_dir = resolved["skill"]
+    statuses = []
+    dsts = []
+    for root in targets:
+        dst = root / skill_dir
+        if dst.is_symlink():
+            try:
+                if os.path.realpath(dst) == os.path.realpath(src):
+                    statuses.append("already_materialized")
+                    dsts.append(str(dst))
+                    continue
+            except OSError:
+                pass
+            return {"status": "error", "error": f"collision: {dst} already exists (symlink to {os.readlink(dst)})"}
+        if dst.exists():
+            return {"status": "error", "error": f"collision: {dst} already exists"}
+
+    for root in targets:
+        dst = root / skill_dir
+        if dst.is_symlink() and os.path.realpath(dst) == os.path.realpath(src):
+            continue
+        root.mkdir(parents=True, exist_ok=True)
+        if mode == "symlink":
+            dst.symlink_to(src)
+        else:
+            shutil.copytree(src, dst, symlinks=False)
+        statuses.append("materialized")
+        dsts.append(str(dst))
+
+    overall = "materialized" if "materialized" in statuses else "already_materialized"
+    return {
+        "status": overall,
+        "name": resolved["name"],
+        "skill": skill_dir,
+        "catalog": resolved["alias"],
+        "source": str(src),
+        "target": dsts[0],
+        "targets": dsts,
+        "mode": mode,
+        "bot": bot,
+    }
+
+
+def dematerialize_catalog_skill(
+    name: str,
+    target_dir=None,
+    bot=None,
+    bots_root=None,
+) -> dict:
+    """Safely remove a materialized symlink pointing into a configured/ondemand catalog root."""
+    raw = str(name or "").strip().lstrip("/")
+    skill_dir = raw.split(":", 1)[1] if ":" in raw else raw
+    if not _safe_skill_dirname(skill_dir):
+        return {"status": "error", "error": f"invalid skill name {skill_dir!r}"}
+    targets, err = _materialization_targets(target_dir=target_dir, bot=bot, bots_root=bots_root)
+    if err:
+        return {"status": "error", "error": err}
+
+    roots = [os.path.realpath(os.path.expanduser(str(s["path"]))) for s in catalog_roots().values()]
+    removed = []
+    for root in targets:
+        dst = root / skill_dir
+        if not dst.is_symlink():
+            if dst.exists():
+                return {"status": "error", "error": f"refusing: {dst} is not a symlink"}
+            continue
+        target_real = os.path.realpath(dst)
+        link_raw = str(os.readlink(dst))
+        under_cat = any(
+            target_real == r or target_real.startswith(r + os.sep) or link_raw.startswith(r + os.sep)
+            for r in roots
+        )
+        if not under_cat:
+            return {"status": "error", "error": f"refusing: {dst} -> {link_raw} is not inside a catalog root"}
+        dst.unlink()
+        removed.append(str(dst))
+    if not removed:
+        return {"status": "not_found", "skill": skill_dir, "error": f"{skill_dir} is not materialized"}
+    return {"status": "demoted", "skill": skill_dir, "removed": removed}
 
 
 def _catalog_dir_admitted(dirname: str, spec: dict) -> bool:
@@ -1190,6 +1392,12 @@ def _scope_for(path: Path) -> str:
         return f"opencode-project:{OPENCODE_PROJECT_ROOT}"
     if p.startswith(str(HERMES_PROJECT_ROOT) + os.sep):
         return f"hermes-project:{HERMES_PROJECT_ROOT}"
+    if p.startswith(str(ORCA_PI_PROJECT_ROOT) + os.sep):
+        return f"orca-project:{ORCA_PI_PROJECT_ROOT}"
+    if p.startswith(str(ORCA_AGENTS_PROJECT_ROOT) + os.sep):
+        return f"orca-project:{ORCA_AGENTS_PROJECT_ROOT}"
+    if p.startswith(str(ORCA_BOT_SKILLS_ROOT) + os.sep):
+        return f"orca-project:{ORCA_BOT_SKILLS_ROOT}"
     return f"project:{PROJECT_ROOT}"
 
 
@@ -1220,6 +1428,15 @@ def visible_scopes() -> set[str]:
         scopes |= {"opencode-personal", f"opencode-project:{OPENCODE_PROJECT_ROOT}"}
     if HERMES_ROOTS:
         scopes |= {"hermes-personal", "hermes-plugin", f"hermes-project:{HERMES_PROJECT_ROOT}"}
+    if ORCA_ROOTS:
+        scopes.add(f"orca-project:{ORCA_PI_PROJECT_ROOT}")
+        if not ZCODE_ROOTS:
+            scopes.add(f"orca-project:{ORCA_AGENTS_PROJECT_ROOT}")
+        try:
+            if (ORCA_BOT_SKILLS_ROOT.parent / "bot.json").is_file():
+                scopes.add(f"orca-project:{ORCA_BOT_SKILLS_ROOT}")
+        except OSError:
+            pass
     if SYNCED_ROOTS:
         scopes.add("claude-synced")
     return scopes | {f"catalog:{a}" for a in catalog_roots()}
@@ -1227,12 +1444,25 @@ def visible_scopes() -> set[str]:
 
 def _configured_catalog_aliases() -> set[str] | None:
     """Aliases the catalog config NAMES, whether or not their folder is usable right now.
-    None means the operator's intent is unknown: the file is absent, unreadable or malformed.
+    None means the operator's intent is unknown: the file is absent, unreadable or malformed
+    (unless the implicit ondemand dir is active).
     An absent file switches catalogs off for discovery and search, but it removes nothing."""
     cfg = _read_json(CATALOG_ROOTS_PATH)
+    has_ondemand = ONDEMAND_ROOTS and ondemand_root().is_dir()
     if not isinstance(cfg, dict):
-        return None
-    return {a for a in cfg if isinstance(a, str) and not a.startswith("_")}
+        return {"ondemand"} if has_ondemand else None
+    aliases = {a for a in cfg if isinstance(a, str) and not a.startswith("_")}
+    if has_ondemand and "ondemand" not in aliases:
+        real_od = os.path.realpath(ondemand_root())
+        covered = any(
+            isinstance(spec, (dict, str))
+            and os.path.realpath(os.path.expanduser(str(spec["path"] if isinstance(spec, dict) else spec))) == real_od
+            for a, spec in cfg.items()
+            if isinstance(a, str) and not a.startswith("_") and (isinstance(spec, str) or spec.get("path"))
+        )
+        if not covered:
+            aliases.add("ondemand")
+    return aliases
 
 
 def _project_scope_root(scope) -> str | None:

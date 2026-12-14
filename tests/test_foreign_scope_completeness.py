@@ -42,6 +42,9 @@ READS_NATIVELY = {
     # `personal` survives only when ~/.hermes/skills resolves to Claude's shelf, which the tuple's
     # shared-shelf probe decides either way (ADR-0100).
     "hermes": {"personal"},
+    # Orca bots (agy / claude / pi) read ~/.claude/skills via bot .agents/skills links plus orca-personal.
+    "orca": {"personal"},
+    "pi": {"personal", "orca-personal"},
 }
 OWN_HEAD = {"claude": ("personal", "plugin", "claude-synced")}
 
@@ -51,7 +54,8 @@ def mods(tmp_path_factory):
     saved = dict(os.environ)
     for flag in ("SKILL_CODEX_ROOTS", "SKILL_COMMANDCODE_ROOTS", "SKILL_OMP_ROOTS",
                  "SKILL_ZCODE_ROOTS", "SKILL_DSH_ROOTS", "SKILL_CLINE_ROOTS",
-                 "SKILL_OPENCODE_ROOTS", "SKILL_HERMES_ROOTS", "SKILL_SYNCED_ROOTS"):
+                 "SKILL_OPENCODE_ROOTS", "SKILL_HERMES_ROOTS", "SKILL_ORCA_ROOTS",
+                 "SKILL_SYNCED_ROOTS"):
         os.environ[flag] = "1"
     tmp = tmp_path_factory.mktemp("engine")
     os.environ.update({"SKILL_CONCIERGE_HARNESS": "claude",

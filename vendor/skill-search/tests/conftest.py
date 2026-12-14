@@ -178,6 +178,7 @@ def _isolate_harness_roots(tmp_path, monkeypatch):
     # PLUGIN_GLOB explicitly (the same pattern the harness roots below use), so this
     # default only closes the gap for a test that doesn't.
     monkeypatch.setattr(skills_discovery, "PERSONAL_ROOT", tmp_path / "claude-personal")
+    monkeypatch.setattr(skills_discovery, "ONDEMAND_DIR", str(tmp_path / "skills-ondemand"))
     monkeypatch.setattr(skills_discovery, "SKILL_DIRS",
                         [tmp_path / "claude-personal", tmp_path / "claude-project"])
     monkeypatch.setattr(skills_discovery, "PLUGIN_GLOB",
@@ -228,6 +229,9 @@ def _isolate_harness_roots(tmp_path, monkeypatch):
     monkeypatch.setattr(skills_discovery, "HERMES_PLUGIN_GLOB",
                         str(hermes_home / "plugins" / "*" / "skills" / "*" / "SKILL.md"))
     monkeypatch.setattr(skills_discovery, "HERMES_CONFIG_YAML", hermes_home / "config.yaml")
+    monkeypatch.setattr(skills_discovery, "ORCA_AGENTS_PROJECT_ROOT", tmp_path / "orca-agents-project")
+    monkeypatch.setattr(skills_discovery, "ORCA_PI_PROJECT_ROOT", tmp_path / "orca-pi-project")
+    monkeypatch.setattr(skills_discovery, "ORCA_BOT_SKILLS_ROOT", tmp_path / "orca-bot-skills")
     # Claude account-synced skills (~/.claude/skills/synced/<bucket>/<name>/SKILL.md).
     monkeypatch.setattr(skills_discovery, "SYNCED_ROOT", tmp_path / "claude-synced", raising=False)
     # ADR-0052 enablement seams: root-relative plugin enumeration reads the Claude
