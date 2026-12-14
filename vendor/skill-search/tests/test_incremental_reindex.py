@@ -566,3 +566,61 @@ def test_a_rebuild_with_the_embedder_down_leaves_the_old_index_in_place(index, m
         server.build_index(force=True)
 
     assert _names() == {"keeper", "other"}
+
+
+def test_shared_project_skill_remains_visible_and_not_dark_across_sibling_projects(tmp_path, monkeypatch):
+    """When Project A and Project B both carry `shared-tool` on disk (e.g. two Orca bots
+    sharing `.agents/skills/*`), Qdrant keeps one point scoped to whichever reindexed last.
+    Project B must still see `shared-tool` in `_indexed_names()`, `_health()` (not dark),
+    and `_scope_filter()`, while genuinely unindexed `only-b` stays dark and `only-a` stays hidden."""
+    collection = f"shared_project_twin_{os.getpid()}"
+    personal = tmp_path / "personal"
+    personal.mkdir()
+    proj_a = tmp_path / "bot-a" / ".agents" / "skills"
+    proj_b = tmp_path / "bot-b" / ".agents" / "skills"
+    for root, names in ((proj_a, ("shared-tool", "only-a")), (proj_b, ("shared-tool", "only-b"))):
+        for n in names:
+            d = root / n
+            d.mkdir(parents=True)
+            (d / "SKILL.md").write_text(f"---\nname: {n}\ndescription: {n} helper\n---\nbody\n", encoding="utf-8")
+
+    monkeypatch.setattr(server, "COLLECTION", collection)
+    monkeypatch.setattr(server, "PROJECT_VOLUMES_PATH", tmp_path / "project-volumes.json")
+    monkeypatch.setattr(server, "META_PATH", tmp_path / "meta.json")
+    monkeypatch.setattr(server, "embed_batch",
+                        lambda texts: [[1.0] + [0.0] * 383 for _ in texts])
+    monkeypatch.setattr(server, "embed_queries",
+                        lambda texts: [[1.0] + [0.0] * 383 for _ in texts])
+    monkeypatch.setattr(server, "_write_next_skills_sidecar", lambda s: None)
+    monkeypatch.setattr(sd, "PERSONAL_ROOT", personal)
+    monkeypatch.setattr(sd, "PLUGIN_GLOB", str(tmp_path / "none" / "**" / "SKILL.md"))
+
+    try:
+        # Index from Project A
+        monkeypatch.setattr(sd, "ZCODE_AGENTS_PROJECT_ROOT", proj_a)
+        monkeypatch.setattr(sd, "SKILL_DIRS", [personal, proj_a])
+        server.build_index(force=True)
+
+        # Switch session view to Project B without reindexing from B
+        monkeypatch.setattr(sd, "ZCODE_AGENTS_PROJECT_ROOT", proj_b)
+        monkeypatch.setattr(sd, "SKILL_DIRS", [personal, proj_b])
+        indexed = server._indexed_names()
+        assert "shared-tool" in indexed
+        assert "only-a" not in indexed
+        assert "only-b" not in indexed
+
+        rep = server._health()
+        assert rep["dark_skills"] == ["only-b"]
+        assert rep["stale_points"] == []
+
+        hits = server._qdrant.query_groups(
+            collection, [1.0] + [0.0] * 383, group_by="name", limit=10, filter=server._scope_filter()
+        )
+        hit_names = {(g["hits"][0]["payload"] or {}).get("name") for g in hits if g.get("hits")}
+        assert "shared-tool" in hit_names
+        assert "only-a" not in hit_names
+    finally:
+        try:
+            server._qdrant.delete_collection(collection)
+        except Exception:
+            pass

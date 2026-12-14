@@ -956,7 +956,9 @@ def _write_catalog_cfg(tmp_path, cfg):
 
 def _isolate_installed(tmp_path, monkeypatch, personal=None):
     """No installed skills unless a personal root is given."""
-    monkeypatch.setattr(sd, "SKILL_DIRS", [personal] if personal else [tmp_path / "no-skills"])
+    root = personal or (tmp_path / "no-skills")
+    monkeypatch.setattr(sd, "PERSONAL_ROOT", root)
+    monkeypatch.setattr(sd, "SKILL_DIRS", [root])
     monkeypatch.setattr(sd, "PLUGIN_GLOB", str(tmp_path / "none" / "**" / "SKILL.md"))
 
 
@@ -1136,3 +1138,64 @@ def test_two_buckets_same_name_pick_a_stable_winner(tmp_path, monkeypatch):
     first = _by_name(sd.discover_skills())["anthropic-skills:skill-creator"]["path"]
     second = _by_name(sd.discover_skills())["anthropic-skills:skill-creator"]["path"]
     assert first == second and "/b0/" in first
+
+
+def test_project_scoped_symlink_does_not_suppress_catalog_twin(tmp_path, monkeypatch):
+    """A CWD-local symlink (e.g., an Orca bot's .agents/skills/foo -> ondemand/foo) is not
+    machine-wide, so it must NOT drop `ondemand:foo` from the shared catalog scope."""
+    personal = tmp_path / "personal"
+    personal.mkdir()
+    cat = tmp_path / "ondemand"
+    make_skill(cat, "tool-a", desc="external catalog copy")
+    proj_agents = tmp_path / "bot-a" / ".agents" / "skills"
+    proj_agents.mkdir(parents=True)
+    (proj_agents / "tool-a").symlink_to(cat / "tool-a")
+    cfg = _write_catalog_cfg(tmp_path, {"ondemand": {"path": str(cat)}})
+    monkeypatch.setattr(sd, "CATALOG_ROOTS_PATH", cfg)
+    monkeypatch.setattr(sd, "PERSONAL_ROOT", personal)
+    monkeypatch.setattr(sd, "ZCODE_AGENTS_PROJECT_ROOT", proj_agents)
+    monkeypatch.setattr(sd, "SKILL_DIRS", [personal, proj_agents])
+    monkeypatch.setattr(sd, "PLUGIN_GLOB", str(tmp_path / "none" / "**" / "SKILL.md"))
+
+    skills = _by_name(sd.discover_skills())
+    assert "tool-a" in skills
+    assert skills["tool-a"]["scope"] == f"zcode-project:{proj_agents}"
+    assert "ondemand:tool-a" in skills
+    assert skills["ondemand:tool-a"]["scope"] == "catalog:ondemand"
+
+
+def test_personal_roots_precede_all_project_roots_in_skill_dirs(tmp_path):
+    """Every machine-wide personal/managed root must precede every CWD-local project root in
+    SKILL_DIRS so a project copy (e.g. .agents/skills/memory-recall) never steals a later
+    harness's personal skill (e.g. cline-personal) into a CWD-local project scope."""
+    import os
+    import subprocess
+    import sys
+
+    home = tmp_path / "home"
+    proj = tmp_path / "proj"
+    cline_dir = home / ".cline" / "data" / "settings" / "skills"
+    make_skill(cline_dir, "memory-recall", desc="from cline personal")
+    make_skill(proj / ".agents" / "skills", "memory-recall", desc="from project agents")
+    vendor_root = str(Path(__file__).resolve().parent.parent)
+    env = {
+        **os.environ,
+        "HOME": str(home),
+        "PYTHONPATH": vendor_root,
+        "SKILL_CONCIERGE_HOME": str(tmp_path / "empty-sc"),
+        "SKILL_CLINE_ROOTS": "1",
+        "SKILL_ZCODE_ROOTS": "1",
+        "SKILL_PLUGIN_FILTER": "0",
+    }
+    code = (
+        "import json; "
+        "from skill_search import skills_discovery as sd; "
+        "d = {s['name']: s['scope'] for s in sd.discover_skills()}; "
+        "print(json.dumps(d))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(proj), env=env, capture_output=True, text=True, check=True,
+    )
+    scopes = json.loads(proc.stdout)
+    assert scopes["memory-recall"] == "cline-personal"

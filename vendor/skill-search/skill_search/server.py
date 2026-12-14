@@ -63,6 +63,30 @@ from skill_search import ports
 from skill_search import orca_bots
 
 
+def _load_local_engine_env() -> None:
+    """Fill unset engine settings from ~/.claude/skill-concierge/engine-env.json (ADR-0099).
+
+    Allows direct CLI runs (`skill-search --health` outside the MCP launcher) to resolve
+    the configured backend/URL/token instead of defaulting to fastembed. Explicit process env
+    still wins via os.environ.setdefault. Fail-open on any error.
+    """
+    path = Path(os.path.expandvars(os.environ.get(
+        "SKILL_CONCIERGE_ENGINE_ENV",
+        str(Path.home() / ".claude" / "skill-concierge" / "engine-env.json"))))
+    try:
+        conf = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(conf, dict):
+        return
+    for k, v in conf.items():
+        if isinstance(k, str) and (k.startswith("SKILL_") or k == "TRIGGERS_MAX"):
+            if isinstance(v, str) and v != "":
+                os.environ.setdefault(k, v)
+
+
+_load_local_engine_env()
+
 # ---------------------------------------------------------------------------
 # Configuration (override via env vars so the same code runs on any machine)
 # ---------------------------------------------------------------------------
@@ -1149,14 +1173,24 @@ def _prunable(existing: dict[str, tuple], desired: dict, visible: set[str]) -> l
             if pid not in desired and (stored[1] is None or stored[1] in visible)]
 
 
-def _scope_filter():
-    """Restrict a query to scopes this session owns. `scope is null` keeps legacy
-    points searchable in the window between deploying this code and reindexing."""
+def _scope_filter(project_names: list[str] | None = None):
+    """Restrict a query to scopes this session owns (plus shared-kit project twins).
+    `scope is null` keeps legacy points searchable in the window between deploying this code
+    and reindexing."""
     vis = sd.visible_scopes()
-    return {"should": [
+    should = [
         *[{"key": "scope", "match": {"value": s}} for s in sorted(vis)],
         {"is_null": {"key": "scope"}},
-    ]}
+    ]
+    names = sd.local_project_skill_names() if project_names is None else project_names
+    if names:
+        should.append({
+            "must": [
+                {"key": "name", "match": {"any": list(names)}},
+                {"must_not": [{"key": "tier", "match": {"value": "external"}}]},
+            ]
+        })
+    return {"should": should}
 
 
 def _installed_only_filter() -> dict:
@@ -1332,7 +1366,7 @@ def _launch_findability_sweep(embedded: int, deleted: int) -> None:
         pass
 
 
-def _indexed_names() -> set[str]:
+def _indexed_names(project_names: list[str] | None = None) -> set[str]:
     """Names indexed AND visible to this session.
 
     Scope-filtered on purpose: the collection is shared across sessions, so an
@@ -1341,9 +1375,10 @@ def _indexed_names() -> set[str]:
     alarm that invited a destructive reindex."""
     names: set[str] = set()
     offset = None
+    flt = _scope_filter(project_names=project_names)
     while True:
         points, offset = _qdrant.scroll(
-            COLLECTION, limit=256, with_payload=["name"], offset=offset, filter=_scope_filter())
+            COLLECTION, limit=256, with_payload=["name"], offset=offset, filter=flt)
         names.update((p.get("payload") or {}).get("name") for p in points)
         if offset is None:
             break
@@ -1802,9 +1837,13 @@ def _health() -> dict:
             f"embedding backend '{EMBED_BACKEND}' ({EMBED_MODEL}) unavailable")
 
     # Dependency: Qdrant + the collection, and disk-vs-index drift.
-    disk_names = {s["name"] for s in discover_skills()}
+    skills = discover_skills()
+    disk_names = {s["name"] for s in skills}
+    proj_names = sorted({
+        s["name"] for s in skills if sd._project_scope_root(s.get("scope")) is not None
+    })
     try:
-        indexed = _indexed_names()
+        indexed = _indexed_names(project_names=proj_names)
         report["qdrant"] = {"store": _STORE, "reachable": True, "indexed": len(indexed)}
         dark = sorted(disk_names - indexed)    # on disk, NOT searchable
         stale = sorted(indexed - disk_names)   # indexed, deleted from disk

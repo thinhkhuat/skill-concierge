@@ -204,27 +204,29 @@ ORCA_AGENTS_PROJECT_ROOT = Path.cwd() / ".agents" / "skills"
 ORCA_PI_PROJECT_ROOT = Path.cwd() / ".pi" / "skills"
 ORCA_BOT_SKILLS_ROOT = Path.cwd() / "skills"
 
-SKILL_DIRS = [PERSONAL_ROOT, PROJECT_ROOT] + (
-    [CODEX_PERSONAL_ROOT, CODEX_PROJECT_ROOT] if CODEX_ROOTS else []
-) + (
-    [COMMANDCODE_PERSONAL_ROOT, COMMANDCODE_PROJECT_ROOT] if COMMANDCODE_ROOTS else []
-) + (
-    [OMP_PERSONAL_ROOT, OMP_PROJECT_ROOT, OMP_MANAGED_ROOT] if OMP_ROOTS else []
-) + (
-    [ZCODE_PERSONAL_ROOT, ZCODE_PROJECT_ROOT, ZCODE_AGENTS_PROJECT_ROOT] if ZCODE_ROOTS else []
-) + (
-    [DSH_PERSONAL_ROOT, DSH_PROJECT_ROOT] if DSH_ROOTS else []
-) + (
-    [CLINE_PERSONAL_ROOT, CLINE_PROJECT_ROOT] if CLINE_ROOTS else []
-) + (
-    [OPENCODE_PERSONAL_ROOT, OPENCODE_PROJECT_ROOT, OPENCODE_CONCIERGE_ROOT] if OPENCODE_ROOTS else []
-) + (
-    [HERMES_PERSONAL_ROOT, HERMES_PROJECT_ROOT] if HERMES_ROOTS else []
-) + (
-    ([ORCA_PI_PROJECT_ROOT]
-     + ([ORCA_AGENTS_PROJECT_ROOT] if not ZCODE_ROOTS else [])
-     + ([ORCA_BOT_SKILLS_ROOT] if (Path.cwd() / "bot.json").is_file() else []))
-    if ORCA_ROOTS else []
+SKILL_DIRS = (
+    [PERSONAL_ROOT]
+    + ([CODEX_PERSONAL_ROOT] if CODEX_ROOTS else [])
+    + ([COMMANDCODE_PERSONAL_ROOT] if COMMANDCODE_ROOTS else [])
+    + ([OMP_PERSONAL_ROOT, OMP_MANAGED_ROOT] if OMP_ROOTS else [])
+    + ([ZCODE_PERSONAL_ROOT] if ZCODE_ROOTS else [])
+    + ([DSH_PERSONAL_ROOT] if DSH_ROOTS else [])
+    + ([CLINE_PERSONAL_ROOT] if CLINE_ROOTS else [])
+    + ([OPENCODE_PERSONAL_ROOT, OPENCODE_CONCIERGE_ROOT] if OPENCODE_ROOTS else [])
+    + ([HERMES_PERSONAL_ROOT] if HERMES_ROOTS else [])
+    + [PROJECT_ROOT]
+    + ([CODEX_PROJECT_ROOT] if CODEX_ROOTS else [])
+    + ([COMMANDCODE_PROJECT_ROOT] if COMMANDCODE_ROOTS else [])
+    + ([OMP_PROJECT_ROOT] if OMP_ROOTS else [])
+    + ([ZCODE_PROJECT_ROOT, ZCODE_AGENTS_PROJECT_ROOT] if ZCODE_ROOTS else [])
+    + ([DSH_PROJECT_ROOT] if DSH_ROOTS else [])
+    + ([CLINE_PROJECT_ROOT] if CLINE_ROOTS else [])
+    + ([OPENCODE_PROJECT_ROOT] if OPENCODE_ROOTS else [])
+    + ([HERMES_PROJECT_ROOT] if HERMES_ROOTS else [])
+    + (([ORCA_PI_PROJECT_ROOT]
+        + ([ORCA_AGENTS_PROJECT_ROOT] if not ZCODE_ROOTS else [])
+        + ([ORCA_BOT_SKILLS_ROOT] if (Path.cwd() / "bot.json").is_file() else []))
+       if ORCA_ROOTS else [])
 )
 # Plugin-bundled skills. Scope to the *cache* (the installed/active copies Claude
 # Code actually loads), NOT ~/.claude/plugins/marketplaces/** — that holds catalog
@@ -1303,19 +1305,52 @@ def _synced_paths() -> list[Path]:
 _HERMES_SHELF_DIRS = (HERMES_PERSONAL_ROOT, HERMES_PROJECT_ROOT)
 
 
+def _dir_skill_paths(d: Path) -> list[Path]:
+    """Direct SKILL.md files under one shelf directory (two-depth for Hermes shelves)."""
+    if not d.exists():
+        return []
+    pat = str(d / "*" / "SKILL.md")
+    # Every other harness shelf is flat. Hermes's own shelf groups skills into category
+    # directories the same way a plugin cache does (`<category>/<skill>/SKILL.md`), so its
+    # two roots get the same two-depth treatment _plugin_paths already gives that shape.
+    raw = (_glob_both_depths(pat) if HERMES_ROOTS and d in _HERMES_SHELF_DIRS
+           else glob.glob(pat))
+    return [Path(p) for p in raw if not _under(p, SYNCED_ROOT)]
+
+
+def local_project_skill_names() -> list[str]:
+    """Names of skills found under this session's CWD-scoped project dirs.
+
+    Skips global shelves (and symlinks resolving directly to PERSONAL_ROOT, such as
+    ~/.agents/skills when CWD is HOME) so callers only scan local project dirs.
+    """
+    names: set[str] = set()
+    try:
+        personal_real = os.path.realpath(PERSONAL_ROOT) if PERSONAL_ROOT.exists() else None
+    except OSError:
+        personal_real = None
+    for d in SKILL_DIRS:
+        if _project_scope_root(_scope_for(d / "_probe_" / "SKILL.md")) is None:
+            continue
+        if personal_real is not None:
+            try:
+                if os.path.realpath(d) == personal_real:
+                    continue
+            except OSError:
+                pass
+        for p in _dir_skill_paths(d):
+            skill = parse_skill(p)
+            if skill and skill["name"]:
+                names.add(skill["name"])
+    return sorted(names)
+
+
 def discover_skill_paths() -> list[Path]:
     """Every SKILL.md path across personal dirs, project dirs, plugins, and (when enabled)
     Claude account-synced skills."""
     paths: list[Path] = []
     for d in SKILL_DIRS:
-        if d.exists():
-            pat = str(d / "*" / "SKILL.md")
-            # Every other harness shelf is flat. Hermes's own shelf groups skills into category
-            # directories the same way a plugin cache does (`<category>/<skill>/SKILL.md`), so its
-            # two roots get the same two-depth treatment _plugin_paths already gives that shape.
-            raw = (_glob_both_depths(pat) if HERMES_ROOTS and d in _HERMES_SHELF_DIRS
-                   else glob.glob(pat))
-            paths += [Path(p) for p in raw if not _under(p, SYNCED_ROOT)]
+        paths += _dir_skill_paths(d)
     paths += _plugin_paths()
     if SYNCED_ROOTS:
         paths += _synced_paths()
@@ -1609,6 +1644,8 @@ def discover_skills() -> list[dict]:
             found.setdefault(skill["name"], skill)   # first writer wins
     seen_real = set()
     for s in found.values():
+        if _project_scope_root(s.get("scope")) is not None:
+            continue                             # CWD-local symlinks must not suppress machine-wide catalog points
         try:
             seen_real.add(os.path.realpath(s["path"]))
         except OSError:

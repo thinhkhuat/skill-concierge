@@ -75,3 +75,30 @@ def test_local_outranks_the_descriptor(tmp_path, monkeypatch):
     f.write_text(json.dumps({"SKILL_EMBED_MODEL": "machine-model"}))
     monkeypatch.setattr(engine_env, "LOCAL_ENV_PATH", f)
     assert engine_env.engine_env(tmp_path)["SKILL_EMBED_MODEL"] == "machine-model"
+
+
+def test_server_direct_import_loads_local_engine_env_when_unset(tmp_path):
+    """Direct CLI runs (`skill-search --health` outside the MCP launcher) must still see
+    SKILL_EMBED_BACKEND / URL / TOKEN from engine-env.json instead of defaulting to fastembed."""
+    import os
+    import subprocess
+
+    f = tmp_path / "engine-env.json"
+    f.write_text(json.dumps({
+        "SKILL_EMBED_BACKEND": "ollama",
+        "SKILL_EMBED_MODEL": "embeddinggemma-2:270m",
+        "SKILL_OLLAMA_URL": "https://gpu.example",
+        "SKILL_EMBED_TOKEN": "tok-123",
+    }))
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SKILL_")}
+    env["PYTHONPATH"] = str(_ROOT / "vendor" / "skill-search")
+    env["SKILL_CONCIERGE_ENGINE_ENV"] = str(f)
+    code = "import json; from skill_search import server; print(json.dumps({'b': server.EMBED_BACKEND, 'm': server.EMBED_MODEL, 'u': server.OLLAMA_URL, 't': server.EMBED_TOKEN}))"
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
+    got = json.loads(out.stdout.strip())
+    assert got == {"b": "ollama", "m": "embeddinggemma-2:270m", "u": "https://gpu.example", "t": "tok-123"}
+
+    # Explicit process env still beats engine-env.json.
+    env["SKILL_EMBED_BACKEND"] = "fastembed"
+    out2 = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
+    assert json.loads(out2.stdout.strip())["b"] == "fastembed"

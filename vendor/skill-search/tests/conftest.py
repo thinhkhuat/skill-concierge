@@ -97,6 +97,7 @@ os.environ["SKILL_COLLECTION"] = f"skillsearch_test_{os.getpid()}"
 os.environ["EMBED_SHIM_HOST"] = "127.0.0.1"
 os.environ["EMBED_SHIM_PORT"] = str(_OWNER.eport) if _OWNER is not None else "1"
 # setdefault so an explicit env (e.g. CI choosing the Ollama tier) still wins.
+os.environ.setdefault("SKILL_CONCIERGE_ENGINE_ENV", os.path.join(_TMP, "no-engine-env.json"))
 os.environ.setdefault("SKILL_META_PATH", os.path.join(_TMP, "meta.json"))
 os.environ.setdefault("SKILL_EMBED_BACKEND", "fastembed")
 os.environ.setdefault("SKILL_VECTOR_SIZE", "384")  # avoids an embed probe in unit tests
