@@ -5,6 +5,12 @@ All notable changes to **skill-concierge**. Format loosely follows
 
 ## [Unreleased]
 
+### Changed
+
+- **The hook's direct TypeSafe call now sends `jev-1.16.0`.** `JEV_DIRECT_TS_MODEL` was
+  `jev-1.14.0`. The hook makes that call only when jevd's ladder is unavailable. A model named by
+  `ENFORCER_JEV_MODEL` or by an `ENFORCER_JEV_BENCH` entry still wins over the constant.
+
 ### Fixed
 
 - **`skill-search --health` reports an unreachable embedder instead of crashing.** In a process with

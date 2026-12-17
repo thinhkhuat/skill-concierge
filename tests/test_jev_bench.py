@@ -70,7 +70,7 @@ def test_unset_bench_is_typesafe_alone(tmp_path, monkeypatch):
     mod = _load(tmp_path, monkeypatch)
     assert [(t["ep"], t["model"], t["timeout"]) for t in mod._jev_bench()] == [("ts", mod.JEV_DIRECT_TS_MODEL, 1.5)]
     assert mod.JEV_MODEL == "auto"
-    assert mod.JEV_DIRECT_TS_MODEL == "jev-1.14.0"
+    assert mod.JEV_DIRECT_TS_MODEL == "jev-1.16.0"
 
 
 def test_bench_parses_tiers_in_order(tmp_path, monkeypatch):
@@ -377,11 +377,11 @@ def test_offline_jevd_with_auto_model_sends_direct_ts_model_never_auto(tmp_path,
         tiers = mod._jev_bench()
         assert [(t["ep"], t["model"]) for t in tiers] == [("ts", mod.JEV_DIRECT_TS_MODEL)]
         mod._jev_call({}, {"ok": {"type": "noul"}}, tiers[0], "ts-key", 1.0)
-        assert sent[-1][1]["model"] == "jev-1.14.0"
+        assert sent[-1][1]["model"] == mod.JEV_DIRECT_TS_MODEL
         assert sent[-1][1]["model"] != "auto"
 
     mod_bench_auto = _load(tmp_path, monkeypatch, ENFORCER_JEV_BENCH="ts:auto", TYPESAFE_API_KEY="ts-key")
-    assert [(t["ep"], t["model"]) for t in mod_bench_auto._jev_bench()] == [("ts", "jev-1.14.0")]
+    assert [(t["ep"], t["model"]) for t in mod_bench_auto._jev_bench()] == [("ts", mod_bench_auto.JEV_DIRECT_TS_MODEL)]
 
     monkeypatch.delenv("ENFORCER_JEV_BENCH", raising=False)
     monkeypatch.delenv("JEVD_URL", raising=False)
@@ -399,8 +399,8 @@ def test_calibrator_offline_ts_fallback_resolves_auto_to_direct_ts_model(tmp_pat
 
     mod = _load(tmp_path, monkeypatch)
     t1 = cal.tier_for(mod, _types.SimpleNamespace(model="auto", endpoint="ts"))
-    assert (t1["ep"], t1["model"]) == ("ts", "jev-1.14.0")
+    assert (t1["ep"], t1["model"]) == ("ts", mod.JEV_DIRECT_TS_MODEL)
 
     monkeypatch.setenv("ENFORCER_JEV_BENCH", "")
     t2 = cal.tier_for(mod, _types.SimpleNamespace(model="auto", endpoint="ts"))
-    assert (t2["ep"], t2["model"]) == ("ts", "jev-1.14.0")
+    assert (t2["ep"], t2["model"]) == ("ts", mod.JEV_DIRECT_TS_MODEL)

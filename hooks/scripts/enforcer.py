@@ -1585,18 +1585,18 @@ JEV_RELAY_URL = (f"http://{EMBED_HOST}:{EMBED_PORT}/jev"
                  if EMBED_HOST in ("127.0.0.1", "localhost", "::1")
                  and (urllib.parse.urlsplit(JEV_URL).hostname or "").lower() == "api.typesafe.ai" else None)
 JEV_MODEL = os.environ.get("ENFORCER_JEV_MODEL", "auto")   # "auto" follows jevd's ladder; explicit env pin still holds
-JEV_DIRECT_TS_MODEL = "jev-1.14.0"
+JEV_DIRECT_TS_MODEL = "jev-1.16.0"
 JEV_TIMEOUT_S = float(os.environ.get("ENFORCER_JEV_TIMEOUT", "1.5"))   # per call; cold wide p90 1.25 s
 # The owner's SystemOne gateway (ADR-0075): the FLYWHEEL_LLM_* seam's host, path /v1/systemone. Slower than
 # TypeSafe's warm relay (wide p50 0.9-1.2 s, max 1.7 s measured 2026-10-03), hence its own per-call timeout.
 _FW = urllib.parse.urlsplit(os.environ.get("FLYWHEEL_LLM_ENDPOINT", ""))
 JEV_GW_HOST = (_FW.hostname or "").lower() if _FW.scheme == "https" else ""
 JEV_GW_URL = f"https://{_FW.netloc}/v1/systemone" if JEV_GW_HOST else None
-# Command Code's SystemOne endpoint (ADR-0079), the owner's preferred provider. It serves only the unversioned
-# `typesafe/jev`, and its Cloudflare front refuses Python's default User-Agent (error 1010). A whole turn there
-# took 2.3-9.4 s against TypeSafe's ~1 s (2026-10-06). Owner's decision: Command Code gets the whole span (5 s,
-# refined to 5.5 s the same evening); its timeout is also the tier's SPAN, the most of the turn it may spend. Only
-# an error, or no answer by the end of the span, sends the turn to the next tier.
+# Command Code's SystemOne endpoint (ADR-0079), the owner's preferred provider. It serves `typesafe/jev` and
+# `typesafe/jev-1.14.0` (checked live on 2026-12-17), and its Cloudflare front refuses Python's default User-Agent
+# (error 1010). A whole turn there took 2.3-9.4 s against TypeSafe's ~1 s (2026-10-06). Owner's decision: Command
+# Code gets the whole span (5 s, refined to 5.5 s the same evening); its timeout is also the tier's SPAN, the most
+# of the turn it may spend. Only an error, or no answer by the end of the span, sends the turn to the next tier.
 JEV_CC_URL = os.environ.get("ENFORCER_JEV_CC_URL", "https://api.commandcode.ai/provider/v1/systemone")
 JEV_CC_TIMEOUT_S = float(os.environ.get("ENFORCER_JEV_CC_TIMEOUT", "5.5"))
 # The index owner's warm relay for Command Code (ADR-0081): its own path, /jev/cc, so an owner that predates
