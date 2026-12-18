@@ -132,7 +132,7 @@ def body_hash(text):
 
 
 def _headers():
-    h = {"Content-Type": "application/json"}
+    h = {"Content-Type": "application/json", "Accept": "application/json"}
     if API_KEY:
         h["Authorization"] = f"Bearer {API_KEY}"
     return h
@@ -175,6 +175,7 @@ def chat(system, user, rate_s=6.0, timeout=120, schema=None):
         # observed live 2026-08-26 as deterministic finish_reason='length' with 0-318 chars
         # of content returned on 7/89 skills; the raise is the documented fix (line ~149).
         "max_tokens": 8192,
+        "stream": False,  # 9Router v0.6.3 Caller Contract (R-028): omitted stream defaults to a mislabelled SSE path that discards valid JSON
     }
     response_format = _response_format(schema)
     if response_format is not None:
@@ -329,6 +330,7 @@ def _selftest():
     saved = API_KEY, SCHEMA_MODE
     try:
         API_KEY = ""
+        assert _headers().get("Accept") == "application/json", "Accept: application/json (9Router Caller Contract, R-028)"
         assert "Authorization" not in _headers(), "no key -> no Authorization header"
         API_KEY = "sk-test"
         assert _headers()["Authorization"] == "Bearer sk-test", "key -> Bearer header"
