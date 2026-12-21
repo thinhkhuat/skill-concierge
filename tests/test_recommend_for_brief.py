@@ -355,6 +355,7 @@ def test_recommend_for_brief_semantic_filters_foreign_and_sends_qdrant_filter(tm
         assert def_by_name["dup-skill"]["scope"] == "personal"
         assert def_by_name["dup-skill"]["path"] == "/Users/u/.claude/skills/dup-skill/SKILL.md"
         assert d_def["include_foreign"] is False
+        assert captured_payloads[0]["limit"] == max(40, 5 * 8)
         must_not = captured_payloads[0]["filter"]["must_not"]
         assert {"key": "tier", "match": {"value": "external"}} in must_not
         scope_clauses = [c for c in must_not if c.get("key") == "scope"]
