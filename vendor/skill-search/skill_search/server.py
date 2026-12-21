@@ -39,6 +39,7 @@ import re
 import sys
 import json
 import time
+import threading
 import uuid
 import logging
 import hashlib
@@ -540,6 +541,7 @@ def _write_manifest(indexed: int) -> None:
         "engine": _ENGINE_BUILD,
     }, indent=2))
     os.replace(_tmp, META_PATH)          # atomic within the directory: old or new, never torn
+    invalidate_staleness_cache()
 
 
 def _read_project_volumes() -> dict[str, dict]:
@@ -666,45 +668,81 @@ def _engine_drift(manifest: dict) -> str | None:
     return other if other != _ENGINE_BUILD else None
 
 
+_STALENESS_CACHE_TTL = 60.0
+_STALENESS_LOCK = threading.Lock()
+_STALENESS_CACHE: tuple[tuple, float, str | None] | None = None
+_STALENESS_GEN = 0
+
+
+def invalidate_staleness_cache() -> None:
+    """Clear the cached `_staleness_warning()` verdict so the next call rescans disk."""
+    global _STALENESS_CACHE, _STALENESS_GEN
+    with _STALENESS_LOCK:
+        _STALENESS_CACHE = None
+        _STALENESS_GEN += 1
+
+
+def _staleness_cache_key() -> tuple:
+    return (str(META_PATH), _ENGINE_BUILD, tuple(str(p) for p in sd.SKILL_DIRS), sd.PLUGIN_GLOB)
+
+
+def _compute_staleness_warning() -> str | None:
+    manifest = _read_manifest()
+    if manifest is None:
+        borrowed = _newest_foreign_manifest()
+        if borrowed is not None:
+            # Another root on this machine indexed the shared collection; freshness is
+            # answered, per-root staleness is simply not knowable from this cwd. Say
+            # nothing rather than crying wolf — the old unconditional warning rode every
+            # Codex search reply and its advice (reindex from here) was the harmful move.
+            return None
+        return "index manifest missing — run reindex() (results may be empty/stale)"
+    if _engine_drift(manifest):
+        # Two causes, opposite remedies, and this process can see neither: it knows its
+        # own build and nothing about other processes. Leftover manifest from a previous
+        # release -> a reindex re-stamps it. A server still live on the old build -> only
+        # a restart helps. Naming one as fact is a coin flip every engine upgrade loses,
+        # since changing the engine necessarily changes the build id.
+        #
+        # This string is read by the MODEL — it rides in every search_skills reply — so it
+        # must not order a reindex either. `reindex()` is an MCP tool that runs INSIDE this
+        # process, the one whose build is in question, and build ids are unordered hashes:
+        # a server cannot tell whether its own build is the newer or the older one. If it
+        # is the older one, reindexing here re-embeds with the stale parser and re-stamps
+        # the manifest BACKWARD, fighting the session-start rebuild. Route to doctor, which
+        # holds the live-server records and decides; the leftover case clears itself.
+        return ("the index was built by a different engine build than this server runs, "
+                "so disk-vs-index comparison is unavailable — do not reindex from here, "
+                "this server's own build is what is in question. Run skill-concierge "
+                "doctor for the decided fix; the common case clears itself at the next "
+                "session start")
+    if _disk_signature() != manifest.get("signature"):
+        return ("skills changed on disk since last index — run reindex() "
+                "or some skills will be missing/stale in results")
+    return None
+
+
 def _staleness_warning() -> str | None:
     """One-line warning if disk has drifted from the last index, else None.
-    Fails open: any error returns None rather than breaking search."""
+    Cached for `_STALENESS_CACHE_TTL` seconds (default 60s) to avoid rescanning
+    every SKILL.md on disk on each search call. Fails open: any error returns
+    None without poisoning the cache."""
+    global _STALENESS_CACHE
     try:
-        manifest = _read_manifest()
-        if manifest is None:
-            borrowed = _newest_foreign_manifest()
-            if borrowed is not None:
-                # Another root on this machine indexed the shared collection; freshness is
-                # answered, per-root staleness is simply not knowable from this cwd. Say
-                # nothing rather than crying wolf — the old unconditional warning rode every
-                # Codex search reply and its advice (reindex from here) was the harmful move.
-                return None
-            return "index manifest missing — run reindex() (results may be empty/stale)"
-        if _engine_drift(manifest):
-            # Two causes, opposite remedies, and this process can see neither: it knows its
-            # own build and nothing about other processes. Leftover manifest from a previous
-            # release -> a reindex re-stamps it. A server still live on the old build -> only
-            # a restart helps. Naming one as fact is a coin flip every engine upgrade loses,
-            # since changing the engine necessarily changes the build id.
-            #
-            # This string is read by the MODEL — it rides in every search_skills reply — so it
-            # must not order a reindex either. `reindex()` is an MCP tool that runs INSIDE this
-            # process, the one whose build is in question, and build ids are unordered hashes:
-            # a server cannot tell whether its own build is the newer or the older one. If it
-            # is the older one, reindexing here re-embeds with the stale parser and re-stamps
-            # the manifest BACKWARD, fighting the session-start rebuild. Route to doctor, which
-            # holds the live-server records and decides; the leftover case clears itself.
-            return ("the index was built by a different engine build than this server runs, "
-                    "so disk-vs-index comparison is unavailable — do not reindex from here, "
-                    "this server's own build is what is in question. Run skill-concierge "
-                    "doctor for the decided fix; the common case clears itself at the next "
-                    "session start")
-        if _disk_signature() != manifest.get("signature"):
-            return ("skills changed on disk since last index — run reindex() "
-                    "or some skills will be missing/stale in results")
+        key = _staleness_cache_key()
+        now = time.monotonic()
+        with _STALENESS_LOCK:
+            cached = _STALENESS_CACHE
+            if cached is not None and cached[0] == key and now < cached[1]:
+                return cached[2]
+            gen = _STALENESS_GEN
+        result = _compute_staleness_warning()
+        with _STALENESS_LOCK:
+            if _STALENESS_GEN == gen:
+                _STALENESS_CACHE = (key, now + _STALENESS_CACHE_TTL, result)
+        return result
     except Exception:
         return None
-    return None
 
 
 # ---------------------------------------------------------------------------
@@ -1814,8 +1852,11 @@ def reindex(force: bool = False) -> str:
     """Update the semantic index. Incremental by default: only new/changed
     skills are re-embedded and deleted skills are dropped. Pass force=True for
     a full clean rebuild. Run after adding/removing/editing skills."""
-    stats = build_index(force=force)
-    return json.dumps({**stats, "collection": COLLECTION})
+    try:
+        stats = build_index(force=force)
+        return json.dumps({**stats, "collection": COLLECTION})
+    finally:
+        invalidate_staleness_cache()
 
 
 def _health() -> dict:

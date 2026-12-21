@@ -42,8 +42,10 @@ def test_disk_signature_is_content_not_mtime(tmp_path, monkeypatch):
     assert server._staleness_warning() is None            # fresh
     import os
     os.utime(f, (1, 1))                                   # mtime-only touch, content UNCHANGED
+    server.invalidate_staleness_cache()
     assert server._staleness_warning() is None            # ROOT-CAUSE FIX: mtime move must NOT false-flag stale
     f.write_text("---\nname: sk\ndescription: d\n---\nCHANGED")   # a real content change
+    server.invalidate_staleness_cache()
     assert server._staleness_warning() is not None        # real drift IS still detected
 
 
@@ -269,6 +271,7 @@ def test_staleness_warning_blames_engine_not_disk_on_drift(tmp_path, monkeypatch
     # Same bogus signature, SAME build -> this really is a disk change, and must say so.
     meta.write_text(json.dumps({"signature": {"count": 99, "hash": "nope"},
                                 "engine": "aaaaaaaaaaaa"}))
+    server.invalidate_staleness_cache()
     warn = server._staleness_warning()
     assert "changed on disk" in warn
 
@@ -579,3 +582,133 @@ def test_own_manifest_still_wins_over_foreign(tmp_path, monkeypatch):
     assert server._read_manifest()["signature"] == "mine"
     got = server._newest_foreign_manifest()
     assert got is not None and got[1] == "cccc3333"     # helper skips the own file
+
+
+# --- _staleness_warning() 60s TTL cache ------------------------------------
+
+def _setup_staleness_fixture(tmp_path, monkeypatch):
+    d = tmp_path / "p" / "sk"
+    d.mkdir(parents=True)
+    f = d / "SKILL.md"
+    f.write_text("---\nname: sk\ndescription: d\n---\nv1")
+    monkeypatch.setattr(sd, "SKILL_DIRS", [tmp_path / "p"])
+    monkeypatch.setattr(sd, "PLUGIN_GLOB", str(tmp_path / "none" / "**" / "SKILL.md"))
+    monkeypatch.setattr(server, "META_PATH", tmp_path / "meta.json")
+    server._write_manifest(1)
+    server.invalidate_staleness_cache()
+    calls = {"n": 0}
+    real_discover = server.discover_skills
+
+    def counting_discover():
+        calls["n"] += 1
+        return real_discover()
+
+    monkeypatch.setattr(server, "discover_skills", counting_discover)
+    clock = [100.0]
+    monkeypatch.setattr(server.time, "monotonic", lambda: clock[0])
+    return f, calls, clock
+
+
+def test_staleness_warning_reuses_cache_within_ttl(tmp_path, monkeypatch):
+    f, calls, clock = _setup_staleness_fixture(tmp_path, monkeypatch)
+    assert server._staleness_warning() is None
+    assert calls["n"] == 1
+
+    f.write_text("---\nname: sk\ndescription: d\n---\nv2")
+    clock[0] = 100.0 + server._STALENESS_CACHE_TTL - 0.1
+    assert server._staleness_warning() is None
+    assert calls["n"] == 1
+
+
+def test_staleness_warning_rescans_after_ttl_expiry(tmp_path, monkeypatch):
+    f, calls, clock = _setup_staleness_fixture(tmp_path, monkeypatch)
+    assert server._staleness_warning() is None
+    assert calls["n"] == 1
+
+    f.write_text("---\nname: sk\ndescription: d\n---\nv2")
+    clock[0] = 100.0 + server._STALENESS_CACHE_TTL - 0.1
+    assert server._staleness_warning() is None
+    assert calls["n"] == 1
+
+    clock[0] = 100.0 + server._STALENESS_CACHE_TTL
+    warn = server._staleness_warning()
+    assert warn is not None and "changed on disk" in warn
+    assert calls["n"] == 2
+
+
+def test_staleness_warning_explicit_invalidation_and_key_change(tmp_path, monkeypatch):
+    f, calls, _clock = _setup_staleness_fixture(tmp_path, monkeypatch)
+    assert server._staleness_warning() is None
+    assert calls["n"] == 1
+
+    f.write_text("---\nname: sk\ndescription: d\n---\nv2")
+    server.invalidate_staleness_cache()
+    warn = server._staleness_warning()
+    assert warn is not None and "changed on disk" in warn
+    assert calls["n"] == 2
+
+    # Key change (different META_PATH) must also bypass the cached entry.
+    other_meta = tmp_path / "other-meta.json"
+    monkeypatch.setattr(server, "META_PATH", other_meta)
+    warn2 = server._staleness_warning()
+    assert warn2 is not None and "manifest missing" in warn2
+
+
+def test_reindex_invalidates_staleness_cache(tmp_path, monkeypatch):
+    f, calls, _clock = _setup_staleness_fixture(tmp_path, monkeypatch)
+    assert server._staleness_warning() is None
+    assert calls["n"] == 1
+
+    f.write_text("---\nname: sk\ndescription: d\n---\nv2")
+    # Stub build_index so this checks reindex()'s own finally invalidation directly.
+    monkeypatch.setattr(server, "build_index", lambda force=False: {"indexed": 1})
+    server.reindex()
+    warn = server._staleness_warning()
+    assert warn is not None and "changed on disk" in warn
+    assert calls["n"] == 2
+
+    # Failure inside build_index must still invalidate the cache via finally.
+    def boom(force=False):
+        raise RuntimeError("embedder down")
+
+    monkeypatch.setattr(server, "build_index", boom)
+    with pytest.raises(RuntimeError, match="embedder down"):
+        server.reindex()
+    assert server._staleness_warning() is not None
+    assert calls["n"] == 3
+
+
+def test_staleness_warning_concurrent_invalidation_does_not_repopulate(tmp_path, monkeypatch):
+    _f, _calls, _clock = _setup_staleness_fixture(tmp_path, monkeypatch)
+    real_discover = server.discover_skills
+    hits = {"n": 0}
+
+    def invalidating_discover():
+        hits["n"] += 1
+        if hits["n"] == 1:
+            server.invalidate_staleness_cache()
+        return real_discover()
+
+    monkeypatch.setattr(server, "discover_skills", invalidating_discover)
+    assert server._staleness_warning() is None
+    assert hits["n"] == 1
+    assert server._staleness_warning() is None
+    assert hits["n"] == 2
+
+
+def test_staleness_warning_error_fails_open_without_caching(tmp_path, monkeypatch):
+    f, _calls, _clock = _setup_staleness_fixture(tmp_path, monkeypatch)
+    real_discover = server.discover_skills
+    state = {"fail": True}
+
+    def flaky_discover():
+        if state["fail"]:
+            state["fail"] = False
+            raise OSError("transient disk error")
+        return real_discover()
+
+    monkeypatch.setattr(server, "discover_skills", flaky_discover)
+    f.write_text("---\nname: sk\ndescription: d\n---\nv2")
+    assert server._staleness_warning() is None
+    warn = server._staleness_warning()
+    assert warn is not None and "changed on disk" in warn
