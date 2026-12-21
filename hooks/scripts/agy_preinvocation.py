@@ -32,7 +32,7 @@ MAX_STDIN_BYTES, MAX_SEEN_BYTES = 256 * 1024, 4096
 SEEN_TTL_S, STALE_TMP_S, LOCK_WAIT_S, PRUNE_CAP = 7 * 24 * 3600, 3600, 0.050, 64
 TOTAL_BUDGET_S, MIN_REMAINING_S = 0.400, 0.005
 OPTION_B_DIM, MIN_SCORE, MAX_HINTS, QDRANT_LIMIT = 768, 0.50, 4, 24
-MAX_EMBED_CHARS, MAX_TRIGGER_CHARS, MAX_Q_CHARS, HEAD_CHARS = 1500, 96, 120, 512
+MAX_EMBED_CHARS, MAX_TRIGGER_CHARS, HEAD_CHARS = 1500, 96, 512
 SILENCE_OUT = "{}\n"
 PULL_HINT = "call bot-mcps_skill-search get_skill/materialize_skill"
 _SYNTHETIC = (
@@ -316,11 +316,14 @@ def _append_ledger(sid: str, chosen: list[dict], fb: str | None, prompt: str,
     if os.environ.get("ENFORCER_LEDGER", "1") == "0":
         return
     with suppress(Exception):
+        stripped = prompt.strip()
         ev = {
             "t": round(time.time(), 3), "sid": sid, "ev": "offer",
             "band": "offer" if chosen else "getaway",
             "offered": [[c["name"], round(float(c["score"]), 4)] for c in chosen],
-            "fallback": fb, "q": prompt.strip()[:MAX_Q_CHARS], "harness": "agy",
+            "fallback": fb, "q_len": len(stripped),
+            "q_hash": hashlib.sha256(stripped.encode("utf-8")).hexdigest()[:12],
+            "harness": "agy",
             **({"embed_ms": e_ms} if e_ms is not None else {}),
             **({"qdrant_ms": q_ms} if q_ms is not None else {}),
         }

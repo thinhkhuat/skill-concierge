@@ -1,6 +1,7 @@
 """Tests for hooks/scripts/agy_preinvocation.py (Antigravity PreInvocation concierge hook)."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
@@ -22,6 +23,16 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import agy_preinvocation  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _isolate_ledger_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep every test (including in-process run_hook calls) off the live ledger."""
+    log_dir = tmp_path / "logs"
+    monkeypatch.setenv("SKILL_CONCIERGE_LOG", str(log_dir))
+    if agy_preinvocation._ledger is not None:
+        monkeypatch.setattr(agy_preinvocation._ledger, "LOG_DIR", log_dir)
+        monkeypatch.setattr(agy_preinvocation._ledger, "LEDGER", log_dir / "skill-invocation-ledger.log")
 
 
 def _write_skill(skills_root: Path, name: str, desc: str = "desc") -> None:
@@ -196,7 +207,10 @@ def test_wire_envelope_exact_inject_steps_and_ledger_row(tmp_path):
         assert row["harness"] == "agy"
         assert row["sid"] == "conv-wire-1"
         assert row["fallback"] is None
-        assert row["q"] == "Audit Vietnamese docx formatting under Decree 30"
+        q_text = "Audit Vietnamese docx formatting under Decree 30"
+        assert "q" not in row
+        assert row["q_len"] == len(q_text)
+        assert row["q_hash"] == hashlib.sha256(q_text.encode("utf-8")).hexdigest()[:12]
         assert row["offered"] == [
             ["vn-gov-docx", 0.8123],
             ["ondemand:tk-create-docx", 0.7538],
@@ -568,6 +582,34 @@ def test_skill_blocklist_kill_switch_and_env_bot_core(tmp_path):
         msg = json.loads(res.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
         assert "vgp-daily-count" not in msg
         assert "off-blocked (0.80)" in msg
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_ledger_omits_raw_prompt_and_secret_token(tmp_path):
+    fake_secret = "sk-" + "test" + "Fake" + "9x7Z" + "0123456789" + "abcdef"
+    prompt = f"Rotate credential token {fake_secret} for staging gateway"
+    srv, port, _hits = _make_mock_server(groups=[_group("vn-gov-docx", 0.72, "Helper desc.")])
+    try:
+        res = _run_subprocess(
+            {"conversationId": "conv-secret-1", "invocationNum": 0, "lastUserInput": prompt},
+            _base_env(tmp_path, port),
+        )
+        assert res.returncode == 0
+        assert res.stderr == ""
+        ledger_path = tmp_path / "logs" / "skill-invocation-ledger.log"
+        raw_ledger = ledger_path.read_text(encoding="utf-8")
+        rows = _read_ledger(tmp_path)
+        assert len(rows) == 1
+        row = rows[0]
+        assert fake_secret not in raw_ledger
+        assert "Rotate credential" not in raw_ledger
+        assert "staging gateway" not in raw_ledger
+        assert "q" not in row
+        assert row["q_len"] == len(prompt.strip())
+        assert row["q_hash"] == hashlib.sha256(prompt.strip().encode("utf-8")).hexdigest()[:12]
+        assert row["harness"] == "agy"
     finally:
         srv.shutdown()
         srv.server_close()
