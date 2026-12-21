@@ -5,6 +5,34 @@ All notable changes to **skill-concierge**. Format loosely follows
 
 ## [Unreleased]
 
+### Added
+
+- **Antigravity `PreInvocation` hints hook (`hooks/scripts/agy_preinvocation.py`).** Lightweight
+  fail-open hook for new user turns (`invocationNum == 0`, locked dedup state under
+  `~/.local/state/skill-concierge/agy-seen`). Queries the Option B embedder (768-dim) and Qdrant
+  within `TOTAL_BUDGET_S=1.000` (raised from 400 ms in `be2e0be`), supports `--harness pi` with
+  caller-supplied `coreSkills` filtering when `harness != "agy"` (`7422e68`), and omits raw prompts
+  from the ledger (logs `q_len` + 12-char `q_hash` only; `ee00858`, which also isolates test ledger
+  env). Shipped across `6ca2d33`, `c28640c`, `ee00858`, `be2e0be`, and `7422e68`.
+- **Antigravity `PostToolUse` follow-through hook (`hooks/scripts/agy_posttooluse.py`, `40b79bb`).**
+  Fail-open hook matching `call_mcp_tool` strictly on `skill-search` servers (including
+  plugin-prefixed names such as `bot-mcps_skill-search`) for `search_skills`, `consult_candidates`,
+  `get_skill`, and `materialize_skill`. Appends `harness="agy"` rows (`ev="search"|"consult"|
+  "get_skill"|"materialize"`) via `hooks/scripts/ledger.py` with zero raw prompt, query, body, or
+  result content.
+- **Pi extension adapter (`adapters/pi/skill-concierge.ext.ts`, `7422e68`).** Fail-open adapter
+  wiring `before_agent_start` (bounded async spawn of `hooks/scripts/agy_preinvocation.py --harness
+  pi`, `1500 ms` timeout / `250 ms` kill grace, hidden `customType: "skill-concierge"` message, zero
+  raw prompt leakage) and `tool_result` (`mcp__skill_search__*`, including codemode-nested calls,
+  appending `harness="pi"` rows with zero raw prompt, query, body, or result content). See
+  [`adapters/pi/README.md`](adapters/pi/README.md).
+- **Backup-first Claude plugin cache refresh script (`scripts/refresh_claude_cache.sh`, `45f4435`,
+  `9561e19`).** Read-only dry run by default; `--apply` archives `installed_plugins.json` and the
+  live cache directory to `~/_ARCHIVE/` (`0700` dir / `0600` files, explicit `SHA256SUMS`), runs
+  `adapters/claude-code/install.sh` with a same-version `adapters/lib/sync.sh` + `safe_write.py`
+  export fallback when drift or a stale `gitCommitSha` remains, and verifies post-apply hashes.
+  Non-blocking Validator P2 follow-up is tracked as `R&D #864` (Planned).
+
 ### Changed
 
 - **The hook's direct TypeSafe call now sends `jev-1.16.0`.** `JEV_DIRECT_TS_MODEL` was
@@ -55,6 +83,12 @@ All notable changes to **skill-concierge**. Format loosely follows
   refused a request, so a search made after an embedder change and before the rebuild failed with
   "HTTP Error 400: Bad Request". The error now carries the owner's own reason, for example
   "Wrong input: Vector dimension error: expected dim: 768, got 384".
+- **`scripts/recommend_for_brief.py` filters cross-harness foreign skill roots by default (`0e63c83`,
+  `c3ea89b`).** Excludes `.hermes`, `.omp`, `.codex`, `.opencode`, `.cline`, `.cursor`, `.zcode`,
+  `.dsh`, `.ohdsh`, `.commandcode`, and `~/.config/opencode` by default while preserving native Orca
+  bot `.agents/skills` shelves labeled `zcode-project:`. Pushes exact foreign scopes into Qdrant
+  `must_not` filters with candidate limit `max(40, top_k * 8)` (asserted in `c3ea89b`), prefers
+  native paths over foreign duplicates, and adds `--include-foreign` as the explicit opt-in.
 
 ## [0.78.0] - 2026-11-27
 

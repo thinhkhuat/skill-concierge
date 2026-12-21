@@ -455,6 +455,58 @@ config, so they refuse to run from a plugin-cache copy (`*/plugins/cache/*`): th
 copy. Clone the repo and run the installer from the clone
 ([ADR-0090](docs/adr/0090-live-smoke-is-the-release-proof.md)).
 
+### Antigravity, Pi & Claude cache refresh (`main@9561e19`)
+
+**Antigravity (`agy`).** Place global hooks strictly in `~/.gemini/config/hooks.json` (leave
+`~/.gemini/settings.json` for Google Gemini CLI only). Use absolute paths for the venv Python and
+your checkout:
+
+```json
+{
+  "skill-concierge": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "\"<home>/.claude/skill-concierge/venv/bin/python\" \"<checkout>/hooks/scripts/agy_preinvocation.py\"",
+        "timeout": 3
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "call_mcp_tool",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"<home>/.claude/skill-concierge/venv/bin/python\" \"<checkout>/hooks/scripts/agy_posttooluse.py\"",
+            "timeout": 2
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+- `hooks/scripts/agy_preinvocation.py` runs once per new user turn (`TOTAL_BUDGET_S=1.000`,
+  `q_len` + `q_hash` only in the ledger, fail-open).
+- `hooks/scripts/agy_posttooluse.py` logs successful `skill-search` MCP calls as `harness="agy"`
+  follow-through rows (`search`, `consult`, `get_skill`, `materialize`) with zero raw prompt,
+  query, body, or result content.
+
+**Pi.** Symlink [`adapters/pi/skill-concierge.ext.ts`](adapters/pi/skill-concierge.ext.ts) into
+`~/.pi/agent/extensions/skill-concierge.ext.ts` and start a fresh Pi session (including `BUTLER`).
+Setup, behavior, and env overrides live in [`adapters/pi/README.md`](adapters/pi/README.md).
+
+**Claude Code cache refresh.** To refresh a same-version or drifted Claude Code plugin cache safely
+with a verified `0700`/`0600` backup and `SHA256SUMS` under `~/_ARCHIVE/`:
+
+```bash
+bash scripts/refresh_claude_cache.sh          # dry run (read-only drift check)
+bash scripts/refresh_claude_cache.sh --apply  # backup, refresh via install.sh (+ fallback), verify
+```
+
+Start a fresh Claude Code session after `--apply` so the reloaded cache takes effect.
+
 ### How a request flows
 
 SessionStart doctrine and self-heals, the per-turn `UserPromptSubmit` gate, on-demand
@@ -527,7 +579,7 @@ date; `docker images` lists what is left to `docker rmi`).
 
 Installed via the plugin marketplace. The plugin bundle (`.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`) is not written by a local installer — it is placed by the marketplace or by `cp` into `~/.claude/plugins/cache/skill-concierge/skill-concierge/<version>/`. The hooks wiring (`hooks/hooks.json` → `UserPromptSubmit` enforcer + ledger, `SessionStart` doctrine + self-heal, `PostToolUse` ledger) and MCP wiring (`.mcp.json` → shared `skill-search` server) ship with the plugin package.
 
-Once installed once via `claude plugin marketplace add` + `claude plugin install`, [`adapters/claude-code/install.sh`](adapters/claude-code/install.sh) keeps the cached copy in sync with this checkout's SSOT version: it runs `claude plugin update skill-concierge@skill-concierge --json -y`, and — only when the marketplace remote hasn't caught up to this checkout yet — falls back to a local `git archive` sync plus a backed-up `installed_plugins.json` repoint. It never touches `enabledPlugins` in `settings.json` or the shared venv/Qdrant stamp, and a session restart is required to pick up a freshly-synced version. Whether Claude Code's own update/session-start logic accepts a hand-repointed registry entry is **unverified** — treat the fallback path as provisional until confirmed by a real update + restart.
+Once installed once via `claude plugin marketplace add` + `claude plugin install`, [`adapters/claude-code/install.sh`](adapters/claude-code/install.sh) keeps the cached copy in sync with this checkout's SSOT version: it runs `claude plugin update skill-concierge@skill-concierge --json -y`, and — only when the marketplace remote hasn't caught up to this checkout yet — falls back to a local `git archive` sync plus a backed-up `installed_plugins.json` repoint. For backup-first same-version refreshes with `SHA256SUMS` verification, use [`scripts/refresh_claude_cache.sh`](scripts/refresh_claude_cache.sh) (`--apply`, see [Antigravity, Pi & Claude cache refresh](#antigravity-pi--claude-cache-refresh-main9561e19)). It never touches `enabledPlugins` in `settings.json` or the shared venv/Qdrant stamp, and a session restart is required to pick up a freshly-synced version. Whether Claude Code's own update/session-start logic accepts a hand-repointed registry entry is **unverified** — treat the fallback path as provisional until confirmed by a real update + restart.
 
 **To uninstall:**
 1. Disable the plugin: `/plugin disable skill-concierge` in Claude Code. This removes the hooks and MCP server from the running session without deleting data.

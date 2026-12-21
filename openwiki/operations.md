@@ -340,7 +340,10 @@ semantically current; that is what `/openwiki:wiki update` and `/graphify . --up
   [`adapters/claude-code/install.sh`](../adapters/claude-code/install.sh)). What each does, what it
   refuses (a downgrade, a disabled Codex plugin) and which parts are unverified is explained once, in
   [`docs/repository-layout.md`](../docs/repository-layout.md) (`adapters/`) and each installer's
-  header. `doctor`'s Codex and Claude Code rows warn when the cached content lags the SSOT.
+  header. For backup-first same-version Claude Code cache refreshes (`0700`/`0600` + `SHA256SUMS`
+  under `~/_ARCHIVE/` plus same-version export fallback), run
+  [`scripts/refresh_claude_cache.sh`](../scripts/refresh_claude_cache.sh) (`--apply`, then start a
+  fresh session). `doctor`'s Codex and Claude Code rows warn when the cached content lags the SSOT.
 
 ## See also
 
