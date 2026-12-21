@@ -35,6 +35,7 @@ OPTION_B_DIM, MIN_SCORE, MAX_HINTS, QDRANT_LIMIT = 768, 0.50, 4, 24
 MAX_EMBED_CHARS, MAX_TRIGGER_CHARS, HEAD_CHARS = 1500, 96, 512
 SILENCE_OUT = "{}\n"
 PULL_HINT = "call bot-mcps_skill-search get_skill/materialize_skill"
+PI_PULL_HINT = "call mcp__skill_search__get_skill/materialize_skill"
 _SYNTHETIC = (
     "<task-notification>", "<agent-message", "Another Claude session sent a message",
     "This session is being continued", "[SYSTEM NOTIFICATION", "<command-name>",
@@ -82,6 +83,8 @@ def _parse_payload(raw: bytes) -> dict | None:
         "transcript_path": _pick(data, ("transcriptPath", "transcript_path"), ""),
         "agent_id": _pick(data, ("agentId", "agent_id"), ""),
         "parent_session": _pick(data, ("parentSession", "parent_session"), ""),
+        "core_skills": [s.strip() for s in cs if isinstance(s, str) and s.strip()]
+        if isinstance(cs := data.get("coreSkills"), list) else [],
     }
 
 def _should_skip(p: dict) -> bool:
@@ -312,7 +315,7 @@ def _compact_trigger(desc: str) -> str:
     return (cut if len(cut) >= 24 else flat[:MAX_TRIGGER_CHARS]).rstrip(".,;:")
 
 def _append_ledger(sid: str, chosen: list[dict], fb: str | None, prompt: str,
-                   e_ms: int | None, q_ms: int | None) -> None:
+                   e_ms: int | None, q_ms: int | None, *, harness: str = "agy") -> None:
     if os.environ.get("ENFORCER_LEDGER", "1") == "0":
         return
     with suppress(Exception):
@@ -323,7 +326,7 @@ def _append_ledger(sid: str, chosen: list[dict], fb: str | None, prompt: str,
             "offered": [[c["name"], round(float(c["score"]), 4)] for c in chosen],
             "fallback": fb, "q_len": len(stripped),
             "q_hash": hashlib.sha256(stripped.encode("utf-8")).hexdigest()[:12],
-            "harness": "agy",
+            "harness": harness,
             **({"embed_ms": e_ms} if e_ms is not None else {}),
             **({"qdrant_ms": q_ms} if q_ms is not None else {}),
         }
@@ -337,12 +340,13 @@ def _append_ledger(sid: str, chosen: list[dict], fb: str | None, prompt: str,
                 f.write(json.dumps(ev, ensure_ascii=False) + "\n")
 
 def run_hook(raw: bytes, *, state_dir: Path | None = None, embed_url: str | None = None,
-             qdrant_url: str | None = None, budget_s: float = TOTAL_BUDGET_S, now_fn=time.time) -> str:
+             qdrant_url: str | None = None, budget_s: float = TOTAL_BUDGET_S, now_fn=time.time,
+             harness: str = "agy", pull_hint: str = PULL_HINT, dedup: bool = True) -> str:
     p = _parse_payload(raw)
     if p is None or _should_skip(p):
         return SILENCE_OUT
-    if not _check_and_update_turn(state_dir or _default_state_dir(), p["conversation_id"],
-                                  p["initial_num_steps"], p["prompt"], now_fn()):
+    if dedup and not _check_and_update_turn(state_dir or _default_state_dir(), p["conversation_id"],
+                                            p["initial_num_steps"], p["prompt"], now_fn()):
         return SILENCE_OUT
     deadline = time.monotonic() + max(0.0, float(budget_s))
     eport = ports.embed_port(default=6363) if ports is not None else 6363
@@ -352,11 +356,14 @@ def run_hook(raw: bytes, *, state_dir: Path | None = None, embed_url: str | None
     cands, fb, e_ms, q_ms = _retrieve(p["prompt"].strip(), deadline, embed_url or def_e, qdrant_url or def_q)
     chosen = []
     if fb is None:
-        chosen = _filter_and_rank(cands, _load_core_skills(p["workspace_paths"], p["cwd"]), _load_blocklist())
-    _append_ledger(p["conversation_id"], chosen, fb, p["prompt"], e_ms, q_ms)
+        core = _load_core_skills(p["workspace_paths"], p["cwd"])
+        if harness != "agy" and p["core_skills"]:
+            core |= set(p["core_skills"])
+        chosen = _filter_and_rank(cands, core, _load_blocklist())
+    _append_ledger(p["conversation_id"], chosen, fb, p["prompt"], e_ms, q_ms, harness=harness)
     if not chosen:
         return SILENCE_OUT
-    body = [f"- {c['name']} ({c['score']:.2f}) · {_compact_trigger(c['description'])} · {PULL_HINT}" for c in chosen]
+    body = [f"- {c['name']} ({c['score']:.2f}) · {_compact_trigger(c['description'])} · {pull_hint}" for c in chosen]
     text = "\n".join(["<skill-concierge-hints>", "Off-core skills matching this turn (fetch before improvising):",
                       *body, "</skill-concierge-hints>"]) + "\n"
     env = {"injectSteps": [{"systemMessage": {"systemMessage": text}}]}
@@ -364,7 +371,11 @@ def run_hook(raw: bytes, *, state_dir: Path | None = None, embed_url: str | None
 
 def main() -> int:
     try:
-        out = run_hook(sys.stdin.buffer.read(MAX_STDIN_BYTES + 1))
+        is_pi = sys.argv[1:] == ["--harness", "pi"]
+        out = run_hook(sys.stdin.buffer.read(MAX_STDIN_BYTES + 1),
+                       harness="pi" if is_pi else "agy",
+                       pull_hint=PI_PULL_HINT if is_pi else PULL_HINT,
+                       dedup=not is_pi)
     except Exception:  # noqa: BLE001
         out = SILENCE_OUT
     sys.stdout.write(out)
