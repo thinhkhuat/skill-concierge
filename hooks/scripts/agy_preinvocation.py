@@ -1,640 +1,309 @@
 #!/usr/bin/env python3
 """Antigravity (agy) PreInvocation hook — lightweight off-core skill hints.
 
-Fires strictly at the start of each new user prompt turn (`invocationNum == 0`,
-deduplicated per conversation turn via atomic locked state mirroring context-gate's
-`agyseen.go`). Skips intermediate tool-loop calls, slash commands, synthetic machine
-events, subagents, and trivial conversational turns with zero network I/O.
-
-Queries the local Option B embedder (`embeddinggemma-2:270m`, 768-dim) and Qdrant
-directly within a hard 400 ms total wall-clock budget, completely bypassing
-`skill_search.server._staleness_warning()`. Emits the exact `agy` protojson wire
-envelope (`{"injectSteps":[{"systemMessage":{"systemMessage":"..."}}]}`) only when
-off-core, non-blocklisted candidates score >= 0.50 (up to 4 compact single-line
-hints). Fails open silently (`{}\\n`, exit 0, zero stderr noise) on every error.
+Fires once per new user turn (`invocationNum == 0`, locked dedup state mirroring
+`agyseen.go`). Skips continuations, slash commands, synthetic events, subagents,
+and trivial turns with zero network I/O. Queries Option B embedder (768-dim) and
+Qdrant directly within 400 ms (skipping `_staleness_warning()`), emitting
+`injectSteps` protojson for off-core hits >= 0.50 (up to 4). Fails open silently.
 """
 from __future__ import annotations
 
-import errno
-import fcntl
-import hashlib
-import http.client
-import json
-import os
-import re
-import socket
-import sys
-import tempfile
-import time
+from contextlib import suppress
+from itertools import islice
 from pathlib import Path
-from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set, Tuple
 from urllib.parse import urlsplit
+import errno, fcntl, hashlib, http.client, json, os, re, socket, sys, tempfile, time
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
-_REPO_ROOT = _SCRIPT_DIR.parents[1]
-_VENDOR_SRC = _REPO_ROOT / "vendor" / "skill-search"
-
-if str(_SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(_SCRIPT_DIR))
-if str(_VENDOR_SRC) not in sys.path:
-    sys.path.insert(0, str(_VENDOR_SRC))
-
+for _p in (str(_SCRIPT_DIR), str(_SCRIPT_DIR.parents[1] / "vendor" / "skill-search")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 try:
     from skill_search import ports
-except Exception:  # noqa: BLE001 - fail-open: use default loopback ports
-    ports = None  # type: ignore[assignment]
-
+except Exception:  # noqa: BLE001
+    ports = None
 try:
     import ledger as _ledger
-except Exception:  # noqa: BLE001 - fail-open: telemetry must never break a turn
-    _ledger = None  # type: ignore[assignment]
+except Exception:  # noqa: BLE001
+    _ledger = None
 
-MAX_STDIN_BYTES = 256 * 1024
-AGY_SEEN_TTL_S = 7 * 24 * 3600
-STALE_TMP_AGE_S = 3600
-MAX_SEEN_RECORD_BYTES = 4096
-MAX_PRUNE_DIR_READ = 512
-MAX_PRUNE_INSPECT = 64
-MAX_PRUNE_JSON_INSPECT = 16
-LOCK_WAIT_S = 0.050
-
-TOTAL_BUDGET_S = 0.400
-MIN_BUDGET_REMAINING_S = 0.005
-OPTION_B_DIM = 768
-MIN_SCORE = 0.50
-MAX_HINTS = 4
-QDRANT_LIMIT = 24
-MAX_PROMPT_EMBED_CHARS = 1500
-MAX_TRIGGER_CHARS = 96
-MAX_LEDGER_Q_CHARS = 120
-SYNTHETIC_HEAD_CHARS = 512
-
+MAX_STDIN_BYTES, MAX_SEEN_BYTES = 256 * 1024, 4096
+SEEN_TTL_S, STALE_TMP_S, LOCK_WAIT_S, PRUNE_CAP = 7 * 24 * 3600, 3600, 0.050, 64
+TOTAL_BUDGET_S, MIN_REMAINING_S = 0.400, 0.005
+OPTION_B_DIM, MIN_SCORE, MAX_HINTS, QDRANT_LIMIT = 768, 0.50, 4, 24
+MAX_EMBED_CHARS, MAX_TRIGGER_CHARS, MAX_Q_CHARS, HEAD_CHARS = 1500, 96, 120, 512
 SILENCE_OUT = "{}\n"
 PULL_HINT = "call bot-mcps_skill-search get_skill/materialize_skill"
-
-_SYNTHETIC_MARKERS = (
-    "<task-notification>",
-    "<agent-message",
-    "Another Claude session sent a message",
-    "This session is being continued",
-    "[SYSTEM NOTIFICATION",
-    "<command-name>",
-    "<command-message>",
-    "<local-command-stdout>",
-    "[Request interrupted by user",
+_SYNTHETIC = (
+    "<task-notification>", "<agent-message", "Another Claude session sent a message",
+    "This session is being continued", "[SYSTEM NOTIFICATION", "<command-name>",
+    "<command-message>", "<local-command-stdout>", "[Request interrupted by user",
 )
-
-_TRIVIAL_PROMPTS = frozenset({
+_TRIVIAL = frozenset({
     "ok", "okay", "k", "kk", "yes", "yep", "yeah", "yup", "no", "nope", "nah",
-    "thanks", "thank you", "thx", "ty", "cheers",
-    "go", "go ahead", "continue", "proceed", "resume", "ship it",
-    "looks good", "lgtm", "sounds good", "got it", "understood", "done", "nice", "great", "cool",
-    "hi", "hello", "hey", "yo", "ping",
+    "thanks", "thank you", "thx", "ty", "cheers", "go", "go ahead", "continue",
+    "proceed", "resume", "ship it", "looks good", "lgtm", "sounds good", "got it",
+    "understood", "done", "nice", "great", "cool", "hi", "hello", "hey", "yo", "ping",
     "cảm ơn", "cam on", "được", "được rồi", "duoc roi", "tiếp tục", "tiep tuc",
     "đồng ý", "dong y", "ừ", "ờ", "okie",
 })
-
 _WS_RE = re.compile(r"\s+")
-_TRIM_PUNCT_RE = re.compile(r"^[\s.,!?;:\"'`~()\[\]{}]+|[\s.,!?;:\"'`~()\[\]{}]+$")
+_TRIM_RE = re.compile(r"^[\s.,!?;:\"'`~()\[\]{}]+|[\s.,!?;:\"'`~()\[\]{}]+$")
 _ALNUM_RE = re.compile(r"\w")
 
+def _expand(raw: str) -> Path:
+    return Path(os.path.expanduser(os.path.expandvars(raw)))
 
-def _first_non_empty(data: Dict[str, Any], *keys: str) -> str:
+def _pick(data: dict, keys: tuple[str, ...], default: str | int):
     for k in keys:
-        val = data.get(k)
-        if isinstance(val, str) and val:
-            return val
-    return ""
+        if type(v := data.get(k)) is type(default) and v != "":
+            return v
+    return default
 
-
-def _first_int(data: Dict[str, Any], *keys: str) -> int:
-    for k in keys:
-        val = data.get(k)
-        if isinstance(val, int) and not isinstance(val, bool):
-            return val
-    return 0
-
-
-def _parse_payload(raw: bytes) -> Optional[Dict[str, Any]]:
+def _parse_payload(raw: bytes) -> dict | None:
     if not raw or len(raw) > MAX_STDIN_BYTES:
         return None
     try:
-        text = raw.decode("utf-8")
-        data = json.loads(text)
+        data = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         return None
     if not isinstance(data, dict):
         return None
     ws_raw = data.get("workspacePaths")
-    workspace_paths = [p for p in ws_raw if isinstance(p, str) and p] if isinstance(ws_raw, list) else []
+    ws = [p for p in ws_raw if isinstance(p, str) and p] if isinstance(ws_raw, list) else []
     cwd = data.get("cwd") if isinstance(data.get("cwd"), str) else ""
-    if not cwd and workspace_paths:
-        cwd = workspace_paths[0]
     return {
-        "conversation_id": _first_non_empty(data, "conversationId", "conversation_id", "session_id"),
-        "invocation_num": _first_int(data, "invocationNum", "invocation_number"),
-        "initial_num_steps": _first_int(data, "initialNumSteps", "initial_num_steps"),
-        "prompt": _first_non_empty(data, "lastUserInput", "prompt"),
-        "workspace_paths": workspace_paths,
-        "cwd": cwd,
-        "transcript_path": _first_non_empty(data, "transcriptPath", "transcript_path"),
-        "agent_id": _first_non_empty(data, "agentId", "agent_id"),
-        "parent_session": _first_non_empty(data, "parentSession", "parent_session"),
+        "conversation_id": _pick(data, ("conversationId", "conversation_id", "session_id"), ""),
+        "invocation_num": _pick(data, ("invocationNum", "invocation_number"), 0),
+        "initial_num_steps": _pick(data, ("initialNumSteps", "initial_num_steps"), 0),
+        "prompt": _pick(data, ("lastUserInput", "prompt"), ""), "workspace_paths": ws,
+        "cwd": cwd or (ws[0] if ws else ""),
+        "transcript_path": _pick(data, ("transcriptPath", "transcript_path"), ""),
+        "agent_id": _pick(data, ("agentId", "agent_id"), ""),
+        "parent_session": _pick(data, ("parentSession", "parent_session"), ""),
     }
 
-
-def _is_subagent(payload: Dict[str, Any]) -> bool:
-    if payload["agent_id"] or payload["parent_session"]:
+def _should_skip(p: dict) -> bool:
+    tp = p["transcript_path"].replace("\\", "/")
+    base, s = os.path.basename(tp), p["prompt"].strip()
+    if (p["invocation_num"] > 0 or p["agent_id"] or p["parent_session"]
+            or "/subagents/" in tp or (base.startswith("agent-") and base.endswith(".jsonl"))
+            or not s or s.startswith("/") or len(s) < 6
+            or any(m in s[:HEAD_CHARS] for m in _SYNTHETIC)):
         return True
-    tp = payload["transcript_path"].replace("\\", "/")
-    if not tp:
-        return False
-    base = os.path.basename(tp)
-    return "/subagents/" in tp or (base.startswith("agent-") and base.endswith(".jsonl"))
-
-
-def _is_trivial_prompt(stripped: str) -> bool:
-    if len(stripped) < 6:
-        return True
-    normalized = _WS_RE.sub(" ", _TRIM_PUNCT_RE.sub("", stripped)).lower()
-    if not normalized or not _ALNUM_RE.search(normalized):
-        return True
-    return normalized in _TRIVIAL_PROMPTS
-
-
-def _skip_reason(payload: Dict[str, Any]) -> Optional[str]:
-    if payload["invocation_num"] > 0:
-        return "agy-continuation"
-    if _is_subagent(payload):
-        return "subagent"
-    stripped = payload["prompt"].strip()
-    if not stripped:
-        return "empty"
-    if stripped.startswith("/"):
-        return "slash-command"
-    head = stripped[:SYNTHETIC_HEAD_CHARS]
-    for marker in _SYNTHETIC_MARKERS:
-        if marker in head:
-            return "machine-event"
-    if _is_trivial_prompt(stripped):
-        return "trivial"
-    return None
-
+    norm = _WS_RE.sub(" ", _TRIM_RE.sub("", s)).lower()
+    return not norm or not _ALNUM_RE.search(norm) or norm in _TRIVIAL
 
 def _default_state_dir() -> Path:
-    override = os.environ.get("SKILL_CONCIERGE_AGY_STATE_DIR", "").strip()
-    if override:
-        return Path(os.path.expanduser(os.path.expandvars(override)))
+    if ov := os.environ.get("SKILL_CONCIERGE_AGY_STATE_DIR", "").strip():
+        return _expand(ov)
     xdg = os.environ.get("XDG_STATE_HOME", "").strip()
-    base = Path(os.path.expanduser(os.path.expandvars(xdg))) if xdg else (Path.home() / ".local" / "state")
-    return base / "skill-concierge" / "agy-seen"
+    return (_expand(xdg) if xdg else Path.home() / ".local" / "state") / "skill-concierge" / "agy-seen"
 
+def _same_inode(fd: int, path: str) -> os.stat_result | None:
+    fs, ps = os.fstat(fd), os.stat(path)
+    return fs if (fs.st_dev, fs.st_ino) == (ps.st_dev, ps.st_ino) else None
 
-def _read_seen_record(fd: int, size: int, now: float) -> Optional[Dict[str, Any]]:
-    if size <= 0 or size > MAX_SEEN_RECORD_BYTES:
+def _read_seen(f, size: int, now: float) -> dict | None:
+    if not (0 < size <= MAX_SEEN_BYTES):
         return None
     try:
-        os.lseek(fd, 0, os.SEEK_SET)
-        raw = os.read(fd, MAX_SEEN_RECORD_BYTES + 1)
-        if not raw or len(raw) > MAX_SEEN_RECORD_BYTES:
-            return None
-        rec = json.loads(raw.decode("utf-8"))
-        if not isinstance(rec, dict):
+        f.seek(0)
+        raw = f.read(MAX_SEEN_BYTES + 1)
+        rec = json.loads(raw.decode("utf-8")) if 0 < len(raw) <= MAX_SEEN_BYTES else None
+        if not isinstance(rec, dict) or (now - os.fstat(f.fileno()).st_mtime) > SEEN_TTL_S:
             return None
         ts = rec.get("ts")
-        if isinstance(ts, (int, float)) and ts > 0 and (now - float(ts)) > AGY_SEEN_TTL_S:
-            return None
-        st = os.fstat(fd)
-        if (now - st.st_mtime) > AGY_SEEN_TTL_S:
-            return None
-        return rec
+        return None if isinstance(ts, (int, float)) and ts > 0 and (now - float(ts)) > SEEN_TTL_S else rec
     except (OSError, UnicodeDecodeError, ValueError):
         return None
 
-
-def _write_atomic(state_dir: Path, target: Path, data: bytes, now: float) -> None:
-    tmp_path = ""
+def _prune_and_write(state_dir: Path, target: Path, data: bytes, now: float) -> None:
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=str(state_dir))
     try:
-        fd, tmp_path = tempfile.mkstemp(prefix=".tmp-", dir=str(state_dir))
-        try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(data)
-            os.chmod(tmp_path, 0o600)
-            os.utime(tmp_path, (now, now))
-            os.replace(tmp_path, str(target))
-            tmp_path = ""
-        finally:
-            if tmp_path:
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
-    except OSError:
-        if tmp_path:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.chmod(tmp, 0o600)
+        os.utime(tmp, (now, now))
+        os.replace(tmp, str(target))
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(tmp)
         raise
-
-
-def _open_locked_record(target: Path, deadline: float) -> Optional[Tuple[int, os.stat_result]]:
-    while True:
-        fd = -1
-        try:
-            fd = os.open(str(target), os.O_RDWR | os.O_CREAT, 0o600)
-            while True:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except OSError as exc:
-                    if exc.errno not in (errno.EWOULDBLOCK, errno.EAGAIN):
-                        raise
-                    if time.monotonic() >= deadline:
-                        os.close(fd)
-                        return None
-                    time.sleep(0.002)
-            f_stat = os.fstat(fd)
-            p_stat = os.stat(str(target))
-            if f_stat.st_dev == p_stat.st_dev and f_stat.st_ino == p_stat.st_ino:
-                return fd, f_stat
-            os.close(fd)
-            fd = -1
-            if time.monotonic() >= deadline:
-                return None
-        except OSError:
-            if fd >= 0:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            raise
-
-
-def _prune_expired(state_dir: Path, self_name: str, now: float) -> None:
-    try:
-        entries: List[os.DirEntry] = []
-        with os.scandir(str(state_dir)) as it:
-            for entry in it:
-                entries.append(entry)
-                if len(entries) >= MAX_PRUNE_DIR_READ:
-                    break
-    except OSError:
-        return
-    if not entries:
-        return
-    start = int(time.time_ns()) % len(entries) if len(entries) > MAX_PRUNE_INSPECT else 0
-    limit = min(len(entries), MAX_PRUNE_INSPECT)
-    tmp_cutoff = min(now, time.time()) - STALE_TMP_AGE_S
-    json_inspected = 0
-    for i in range(limit):
-        entry = entries[(start + i) % len(entries)]
-        name = entry.name
-        if name == self_name:
-            continue
-        try:
-            if entry.is_dir(follow_symlinks=False):
-                continue
-            st = entry.stat(follow_symlinks=False)
-        except OSError:
-            continue
-        if name.startswith(".tmp-"):
-            if st.st_mtime < tmp_cutoff:
-                try:
+    tmp_cutoff = min(now, time.time()) - STALE_TMP_S
+    with suppress(OSError), os.scandir(str(state_dir)) as it:
+        for entry in islice(it, PRUNE_CAP):
+            with suppress(OSError):
+                if entry.name == target.name or entry.is_dir(follow_symlinks=False):
+                    continue
+                st = entry.stat(follow_symlinks=False)
+                if entry.name.startswith(".tmp-") and st.st_mtime < tmp_cutoff:
                     os.unlink(entry.path)
-                except OSError:
-                    pass
-            continue
-        if not name.endswith(".json"):
-            continue
-        expired = (now - st.st_mtime) > AGY_SEEN_TTL_S
-        if not expired and json_inspected < MAX_PRUNE_JSON_INSPECT:
-            json_inspected += 1
-            try:
-                fd = os.open(entry.path, os.O_RDONLY)
-                try:
-                    rec = _read_seen_record(fd, st.st_size, now)
-                    if rec is None:
-                        expired = (now - st.st_mtime) > AGY_SEEN_TTL_S
-                finally:
-                    os.close(fd)
-            except OSError:
-                continue
-        if expired:
-            _prune_file_if_expired(Path(entry.path), now)
+                elif entry.name.endswith(".json") and (now - st.st_mtime) > SEEN_TTL_S:
+                    with os.fdopen(os.open(entry.path, os.O_RDONLY), "rb") as f:
+                        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        if (fs := _same_inode(f.fileno(), entry.path)) and (now - fs.st_mtime) > SEEN_TTL_S:
+                            os.unlink(entry.path)
 
-
-def _prune_file_if_expired(path: Path, now: float) -> None:
-    fd = -1
-    try:
-        fd = os.open(str(path), os.O_RDONLY)
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        f_stat = os.fstat(fd)
-        p_stat = os.stat(str(path))
-        if f_stat.st_dev != p_stat.st_dev or f_stat.st_ino != p_stat.st_ino:
-            return
-        rec = _read_seen_record(fd, f_stat.st_size, now)
-        if rec is None or (now - f_stat.st_mtime) > AGY_SEEN_TTL_S:
-            os.unlink(str(path))
-    except OSError:
-        return
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-
-
-def _check_and_update_turn(
-    state_dir: Path,
-    conversation_id: str,
-    initial_num_steps: int,
-    prompt: str,
-    now: float,
-) -> bool:
+def _check_and_update_turn(state_dir: Path, conv_id: str, steps: int, prompt: str, now: float) -> bool:
     """Return True if this non-slash PreInvocation(0) call starts a new user turn."""
-    if not conversation_id:
+    if not conv_id:
         return True
-    steps = max(0, initial_num_steps)
-    prompt_hash = hashlib.sha256(prompt.strip().encode("utf-8")).hexdigest()
-    target = state_dir / (hashlib.sha256(conversation_id.encode("utf-8")).hexdigest() + ".json")
+    steps = max(0, steps)
+    phash = hashlib.sha256(prompt.strip().encode("utf-8")).hexdigest()
+    target = state_dir / f"{hashlib.sha256(conv_id.encode('utf-8')).hexdigest()}.json"
+    deadline = time.monotonic() + LOCK_WAIT_S
     try:
         state_dir.mkdir(parents=True, exist_ok=True)
-        try:
+        with suppress(OSError):
             os.chmod(str(state_dir), 0o700)
-        except OSError:
-            pass
-        locked = _open_locked_record(target, time.monotonic() + LOCK_WAIT_S)
-        if locked is None:
-            # Another invocation holds the lock for this conversation right now.
-            return False
-        fd, f_stat = locked
-        try:
-            rec = _read_seen_record(fd, f_stat.st_size, now)
-            if rec is None:
-                should_fire = True
-            else:
-                last_steps = rec.get("lastStepCount")
-                last_steps_int = last_steps if isinstance(last_steps, int) and not isinstance(last_steps, bool) else -1
-                last_hash = rec.get("lastPromptHash") if isinstance(rec.get("lastPromptHash"), str) else ""
-                should_fire = not (last_steps_int == steps and last_hash == prompt_hash)
-            next_rec = {
-                "lastStepCount": steps,
-                "lastPromptHash": prompt_hash,
-                "ts": int(now),
-            }
-            _write_atomic(state_dir, target, json.dumps(next_rec).encode("utf-8"), now)
-        finally:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        _prune_expired(state_dir, target.name, now)
-        return should_fire
+        while True:
+            with os.fdopen(os.open(str(target), os.O_RDWR | os.O_CREAT, 0o600), "r+b") as f:
+                while True:
+                    try:
+                        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except OSError as exc:
+                        if exc.errno not in (errno.EWOULDBLOCK, errno.EAGAIN):
+                            raise
+                        if time.monotonic() >= deadline:
+                            return False
+                        time.sleep(0.002)
+                if (fs := _same_inode(f.fileno(), str(target))) is not None:
+                    rec = _read_seen(f, fs.st_size, now) or {}
+                    fire = not (type(rec.get("lastStepCount")) is int and rec["lastStepCount"] == steps
+                                and rec.get("lastPromptHash") == phash)
+                    data = json.dumps({"lastStepCount": steps, "lastPromptHash": phash, "ts": int(now)}).encode()
+                    _prune_and_write(state_dir, target, data, now)
+                    break
+                if time.monotonic() >= deadline:
+                    return False
+        return fire
     except OSError:
-        # Fail-open on corrupt/unwritable state directory, mirroring agyseen.go.
         return True
 
-
-def _load_blocklist() -> FrozenSet[str]:
+def _load_blocklist() -> frozenset[str]:
     if os.environ.get("SKILL_BLOCKLIST", "1") == "0":
         return frozenset()
-    raw_path = (
-        os.environ.get("SKILL_CONCIERGE_BLOCKLIST", "").strip()
-        or os.environ.get("SKILL_BLOCKLIST_PATH", "").strip()
-        or str(Path.home() / ".claude" / "skill-concierge" / "blocklist.json")
-    )
-    path = Path(os.path.expanduser(os.path.expandvars(raw_path)))
+    raw = (os.environ.get("SKILL_CONCIERGE_BLOCKLIST", "").strip()
+           or os.environ.get("SKILL_BLOCKLIST_PATH", "").strip()
+           or str(Path.home() / ".claude" / "skill-concierge" / "blocklist.json"))
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        lst = data.get("blocked", []) if isinstance(data, dict) else []
-        if not isinstance(lst, list):
-            return frozenset()
-        return frozenset(item.strip() for item in lst if isinstance(item, str) and item.strip())
-    except (OSError, UnicodeError, ValueError, TypeError):
+        lst = json.loads(_expand(raw).read_text(encoding="utf-8")).get("blocked", [])
+        return frozenset(s for i in lst if isinstance(i, str) and (s := i.strip())) if isinstance(lst, list) else frozenset()
+    except (OSError, UnicodeError, ValueError, TypeError, AttributeError):
         return frozenset()
 
-
-def _bare_name(name: str) -> str:
-    return name.rsplit(":", 1)[1] if ":" in name else name
-
-
-def _is_blocked(name: str, blocked: FrozenSet[str]) -> bool:
-    if not blocked:
-        return False
-    return name in blocked or (":" in name and _bare_name(name) in blocked)
-
-
-def _scan_skills_dir(skills_dir: Path, out: Set[str]) -> None:
-    if not skills_dir.is_dir():
-        return
-    try:
-        for entry in skills_dir.iterdir():
-            if entry.name.startswith("."):
-                continue
-            try:
-                if (entry / "SKILL.md").is_file():
-                    out.add(entry.name)
-            except OSError:
-                continue
-    except OSError:
-        return
-
-
-def _load_core_skills(workspace_paths: List[str], cwd: str) -> Set[str]:
-    core: Set[str] = set()
-    try:
-        home_resolved = Path.home().resolve()
-    except OSError:
-        home_resolved = None
-    roots: List[Path] = []
-    for raw in list(workspace_paths) + ([cwd] if cwd else []):
-        if not raw:
-            continue
-        p = Path(os.path.expanduser(os.path.expandvars(raw)))
-        try:
-            resolved = p.resolve()
-        except OSError:
-            resolved = p
-        if home_resolved is not None and resolved == home_resolved:
+def _load_core_skills(workspaces: list[str], cwd: str) -> set[str]:
+    home = None
+    with suppress(OSError):
+        home = Path.home().resolve()
+    roots: list[Path] = []
+    for raw in (*workspaces, cwd):
+        if raw:
+            p = _expand(raw)
+            with suppress(OSError):
+                p = p.resolve()
             # Never treat ~/.agents/skills (the global pool) as one bot's trimmed core.
-            continue
-        if resolved not in roots:
-            roots.append(resolved)
-    bot_slug = os.environ.get("SKILL_CONCIERGE_BOT", "").strip()
-    if bot_slug:
-        bots_raw = os.environ.get("SKILL_ORCA_BOTS_DIR", "").strip()
-        bots_dir = Path(os.path.expanduser(os.path.expandvars(bots_raw))) if bots_raw else (Path.home() / ".orca" / "bots")
-        bot_dir = bots_dir / bot_slug
-        if bot_dir not in roots:
-            roots.append(bot_dir)
-    for root in roots:
-        _scan_skills_dir(root / ".agents" / "skills", core)
+            if (home is None or p != home) and p not in roots:
+                roots.append(p)
+    if bot := os.environ.get("SKILL_CONCIERGE_BOT", "").strip():
+        roots.append(_expand(os.environ.get("SKILL_ORCA_BOTS_DIR", "").strip() or "~/.orca/bots") / bot)
+    core: set[str] = set()
+    for root in set(roots):
+        with suppress(OSError):
+            core |= {m.parent.name for m in (root / ".agents" / "skills").glob("*/SKILL.md")
+                     if not m.parent.name.startswith(".") and m.is_file()}
     return core
 
-
-def _endpoints() -> Tuple[str, str]:
-    embed_host = os.environ.get("EMBED_SHIM_HOST", "127.0.0.1")
-    if ports is not None:
-        embed_port = ports.embed_port(default=6363)
-        qdrant_url = ports.qdrant_url(default_port=6333).rstrip("/")
-    else:
-        embed_port = 6363
-        qdrant_url = "http://localhost:6333"
-    collection = os.environ.get("SKILL_COLLECTION", "claude_skills")
-    return f"http://{embed_host}:{embed_port}/embed", f"{qdrant_url}/collections/{collection}/points/query/groups"
-
-
-def _post_json(url: str, payload: Dict[str, Any], deadline: float) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    remaining = deadline - time.monotonic()
-    if remaining <= MIN_BUDGET_REMAINING_S:
+def _post_json(url: str, payload: dict, deadline: float) -> tuple[dict | None, str | None]:
+    remaining, parsed = deadline - time.monotonic(), urlsplit(url)
+    if remaining <= MIN_REMAINING_S:
         return None, "timeout"
-    parsed = urlsplit(url)
-    host = parsed.hostname
-    if not host:
+    if not parsed.hostname:
         return None, "down"
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    path = parsed.path or "/"
-    if parsed.query:
-        path = f"{path}?{parsed.query}"
-    conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
-    body = json.dumps(payload).encode("utf-8")
+    path = f"{parsed.path or '/'}?{parsed.query}" if parsed.query else (parsed.path or "/")
+    cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
     conn = None
     try:
-        conn = conn_cls(host, port, timeout=remaining)
-        conn.request("POST", path, body=body, headers={"Content-Type": "application/json"})
-        raw_status = conn.getresponse()
-        if raw_status.status != 200:
-            return None, "down"
+        conn = cls(parsed.hostname, port, timeout=remaining)
+        conn.request("POST", path, body=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
         left = deadline - time.monotonic()
-        if left <= MIN_BUDGET_REMAINING_S:
-            return None, "timeout"
-        # HTTPConnection moves its socket onto HTTPResponse.fp for close-delimited
-        # / HTTP/1.0 responses, leaving conn.sock as None; update both handles.
-        sock = conn.sock
-        fp = getattr(raw_status, "fp", None)
-        if fp is not None:
-            raw_fp = getattr(fp, "raw", fp)
-            sock = getattr(raw_fp, "_sock", sock)
+        if resp.status != 200 or left <= MIN_REMAINING_S:
+            return None, ("down" if resp.status != 200 else "timeout")
+        # HTTPConnection moves its socket to resp.fp.raw._sock for close-delimited/HTTP 1.0 replies.
+        fp = getattr(resp, "fp", None)
+        sock = getattr(getattr(fp, "raw", fp), "_sock", conn.sock) if fp is not None else conn.sock
         if sock is not None:
             sock.settimeout(left)
-        raw = raw_status.read()
+        raw = resp.read()
         if time.monotonic() > deadline:
             return None, "timeout"
         data = json.loads(raw.decode("utf-8"))
-        return (data if isinstance(data, dict) else None), (None if isinstance(data, dict) else "down")
+        return (data, None) if isinstance(data, dict) else (None, "down")
     except (socket.timeout, TimeoutError):
         return None, "timeout"
     except OSError as exc:
-        if "timed out" in str(exc).lower():
-            return None, "timeout"
-        return None, "down"
+        return None, ("timeout" if "timed out" in str(exc).lower() else "down")
     except (ValueError, http.client.HTTPException):
         return None, "down"
     finally:
         if conn is not None:
-            try:
+            with suppress(OSError):
                 conn.close()
-            except OSError:
-                pass
 
-
-def _retrieve_candidates(
-    prompt: str,
-    deadline: float,
-    embed_url: str,
-    qdrant_url: str,
-) -> Tuple[List[Dict[str, Any]], Optional[str], Optional[int], Optional[int]]:
+def _retrieve(prompt: str, deadline: float, embed_url: str, qdrant_url: str):
     t0 = time.monotonic()
-    emb_data, emb_err = _post_json(embed_url, {"text": prompt[:MAX_PROMPT_EMBED_CHARS]}, deadline)
-    embed_ms = int((time.monotonic() - t0) * 1000)
-    if emb_err == "timeout":
-        return [], "embed_timeout", embed_ms, None
-    if emb_err is not None or not emb_data:
-        return [], "embed_down", embed_ms, None
-    vec = emb_data.get("vector")
+    emb, err = _post_json(embed_url, {"text": prompt[:MAX_EMBED_CHARS]}, deadline)
+    e_ms = int((time.monotonic() - t0) * 1000)
+    if err == "timeout":
+        return [], "embed_timeout", e_ms, None
+    vec = emb.get("vector") if err is None and emb else None
     if not isinstance(vec, list) or len(vec) != OPTION_B_DIM:
-        return [], "embed_down", embed_ms, None
-
+        return [], "embed_down", e_ms, None
     t1 = time.monotonic()
-    q_body = {
-        "query": vec,
-        "group_by": "name",
-        "group_size": 1,
-        "limit": QDRANT_LIMIT,
-        "score_threshold": MIN_SCORE,
-        "with_payload": ["name", "description", "scope", "tier"],
-    }
-    q_data, q_err = _post_json(qdrant_url, q_body, deadline)
-    qdrant_ms = int((time.monotonic() - t1) * 1000)
-    if q_err is not None or not q_data:
-        return [], "qdrant_down", embed_ms, qdrant_ms
-
-    groups = ((q_data.get("result") or {}).get("groups")) or []
+    qd, qerr = _post_json(qdrant_url, {
+        "query": vec, "group_by": "name", "group_size": 1, "limit": QDRANT_LIMIT,
+        "score_threshold": MIN_SCORE, "with_payload": ["name", "description", "scope", "tier"],
+    }, deadline)
+    q_ms = int((time.monotonic() - t1) * 1000)
+    groups = ((qd.get("result") or {}).get("groups") or []) if qerr is None and qd else None
     if not isinstance(groups, list):
-        return [], "qdrant_down", embed_ms, qdrant_ms
-    candidates: List[Dict[str, Any]] = []
-    for grp in groups:
-        if not isinstance(grp, dict):
-            continue
-        hits = grp.get("hits") or []
-        if not hits or not isinstance(hits[0], dict):
-            continue
-        top = hits[0]
-        pl = top.get("payload") or {}
-        if not isinstance(pl, dict):
-            pl = {}
-        name = str(pl.get("name") or grp.get("id") or "").strip()
-        if not name:
-            continue
-        raw_score = top.get("score")
-        if not isinstance(raw_score, (int, float)) or isinstance(raw_score, bool):
-            continue
-        candidates.append({
-            "name": name,
-            "score": float(raw_score),
-            "description": str(pl.get("description") or ""),
-            "scope": str(pl.get("scope") or ""),
-            "tier": str(pl.get("tier") or ""),
-        })
-    return candidates, None, embed_ms, qdrant_ms
+        return [], "qdrant_down", e_ms, q_ms
+    out = []
+    for g in groups:
+        top = g["hits"][0] if isinstance(g, dict) and isinstance(g.get("hits"), list) and g["hits"] else None
+        if isinstance(top, dict) and isinstance(sc := top.get("score"), (int, float)) and not isinstance(sc, bool):
+            pl = top.get("payload") if isinstance(top.get("payload"), dict) else {}
+            if name := str(pl.get("name") or g.get("id") or "").strip():
+                out.append({"name": name, "score": float(sc), "description": str(pl.get("description") or ""),
+                            "scope": str(pl.get("scope") or ""), "tier": str(pl.get("tier") or "")})
+    return out, None, e_ms, q_ms
 
-
-def _filter_and_rank(
-    candidates: List[Dict[str, Any]],
-    core_skills: Set[str],
-    blocked: FrozenSet[str],
-) -> List[Dict[str, Any]]:
-    ranked = sorted(candidates, key=lambda c: (-float(c["score"]), str(c["name"])))
-    chosen: List[Dict[str, Any]] = []
-    seen_bare: Set[str] = set()
-    for item in ranked:
-        score = float(item["score"])
-        if score < MIN_SCORE:
-            continue
+def _filter_and_rank(candidates: list[dict], core: set[str], blocked: frozenset[str]) -> list[dict]:
+    chosen, seen = [], set()
+    for item in sorted(candidates, key=lambda c: (-float(c["score"]), str(c["name"]))):
         name = str(item["name"])
-        bare = _bare_name(name)
-        if name in core_skills or bare in core_skills:
+        bare = name.rsplit(":", 1)[-1]
+        if float(item["score"]) < MIN_SCORE or name in core or bare in core or bare in seen:
             continue
-        if _is_blocked(name, blocked):
+        if blocked and (name in blocked or (":" in name and bare in blocked)):
             continue
-        if bare in seen_bare:
-            continue
-        seen_bare.add(bare)
+        seen.add(bare)
         chosen.append(item)
         if len(chosen) >= MAX_HINTS:
             break
     return chosen
-
 
 def _compact_trigger(desc: str) -> str:
     flat = _WS_RE.sub(" ", desc or "").strip()
     if not flat:
         return "match candidate"
     for sep in (". ", "! ", "? "):
-        idx = flat.find(sep)
-        if 12 <= idx < MAX_TRIGGER_CHARS:
+        if 12 <= (idx := flat.find(sep)) < MAX_TRIGGER_CHARS:
             flat = flat[:idx].strip()
             break
     if len(flat) <= MAX_TRIGGER_CHARS:
@@ -642,106 +311,61 @@ def _compact_trigger(desc: str) -> str:
     cut = flat[:MAX_TRIGGER_CHARS].rsplit(" ", 1)[0].strip()
     return (cut if len(cut) >= 24 else flat[:MAX_TRIGGER_CHARS]).rstrip(".,;:")
 
-
-def _format_agy_output(chosen: List[Dict[str, Any]]) -> str:
-    if not chosen:
-        return SILENCE_OUT
-    lines = ["<skill-concierge-hints>", "Off-core skills matching this turn (fetch before improvising):"]
-    for item in chosen:
-        trigger = _compact_trigger(str(item.get("description") or ""))
-        lines.append(f"- {item['name']} ({item['score']:.2f}) · {trigger} · {PULL_HINT}")
-    lines.append("</skill-concierge-hints>")
-    text = "\n".join(lines) + "\n"
-    envelope = {"injectSteps": [{"systemMessage": {"systemMessage": text}}]}
-    return json.dumps(envelope, ensure_ascii=False) + "\n"
-
-
-def _append_ledger(
-    conversation_id: str,
-    chosen: List[Dict[str, Any]],
-    fallback: Optional[str],
-    prompt: str,
-    embed_ms: Optional[int],
-    qdrant_ms: Optional[int],
-) -> None:
+def _append_ledger(sid: str, chosen: list[dict], fb: str | None, prompt: str,
+                   e_ms: int | None, q_ms: int | None) -> None:
     if os.environ.get("ENFORCER_LEDGER", "1") == "0":
         return
-    try:
-        ev: Dict[str, Any] = {
-            "t": round(time.time(), 3),
-            "sid": conversation_id,
-            "ev": "offer",
+    with suppress(Exception):
+        ev = {
+            "t": round(time.time(), 3), "sid": sid, "ev": "offer",
             "band": "offer" if chosen else "getaway",
             "offered": [[c["name"], round(float(c["score"]), 4)] for c in chosen],
-            "fallback": fallback,
-            "q": prompt.strip()[:MAX_LEDGER_Q_CHARS],
-            "harness": "agy",
+            "fallback": fb, "q": prompt.strip()[:MAX_Q_CHARS], "harness": "agy",
+            **({"embed_ms": e_ms} if e_ms is not None else {}),
+            **({"qdrant_ms": q_ms} if q_ms is not None else {}),
         }
-        if embed_ms is not None:
-            ev["embed_ms"] = embed_ms
-        if qdrant_ms is not None:
-            ev["qdrant_ms"] = qdrant_ms
         env_log = os.environ.get("SKILL_CONCIERGE_LOG", "").strip()
         if _ledger is not None and (not env_log or Path(env_log) == _ledger.LOG_DIR):
             _ledger._append(ev)
         else:
-            log_dir = Path(env_log) if env_log else (Path.home() / ".claude" / "skill-concierge" / "logs")
-            log_dir.mkdir(parents=True, exist_ok=True)
-            with (log_dir / "skill-invocation-ledger.log").open("a", encoding="utf-8") as f:
+            ldir = Path(env_log) if env_log else Path.home() / ".claude" / "skill-concierge" / "logs"
+            ldir.mkdir(parents=True, exist_ok=True)
+            with (ldir / "skill-invocation-ledger.log").open("a", encoding="utf-8") as f:
                 f.write(json.dumps(ev, ensure_ascii=False) + "\n")
-    except Exception:  # noqa: BLE001 - fail-silent telemetry boundary
-        return
 
-
-def run_hook(
-    raw: bytes,
-    *,
-    state_dir: Optional[Path] = None,
-    embed_url: Optional[str] = None,
-    qdrant_url: Optional[str] = None,
-    budget_s: float = TOTAL_BUDGET_S,
-    now_fn: Callable[[], float] = time.time,
-) -> str:
-    payload = _parse_payload(raw)
-    if payload is None:
+def run_hook(raw: bytes, *, state_dir: Path | None = None, embed_url: str | None = None,
+             qdrant_url: str | None = None, budget_s: float = TOTAL_BUDGET_S, now_fn=time.time) -> str:
+    p = _parse_payload(raw)
+    if p is None or _should_skip(p):
         return SILENCE_OUT
-    if _skip_reason(payload) is not None:
+    if not _check_and_update_turn(state_dir or _default_state_dir(), p["conversation_id"],
+                                  p["initial_num_steps"], p["prompt"], now_fn()):
         return SILENCE_OUT
-    now = now_fn()
-    sdir = state_dir if state_dir is not None else _default_state_dir()
-    if not _check_and_update_turn(
-        sdir,
-        payload["conversation_id"],
-        payload["initial_num_steps"],
-        payload["prompt"],
-        now,
-    ):
-        return SILENCE_OUT
-
     deadline = time.monotonic() + max(0.0, float(budget_s))
-    default_embed, default_qdrant = _endpoints()
-    candidates, fallback, embed_ms, qdrant_ms = _retrieve_candidates(
-        payload["prompt"].strip(),
-        deadline,
-        embed_url or default_embed,
-        qdrant_url or default_qdrant,
-    )
-    core_skills = _load_core_skills(payload["workspace_paths"], payload["cwd"])
-    blocked = _load_blocklist()
-    chosen = _filter_and_rank(candidates, core_skills, blocked) if fallback is None else []
-    _append_ledger(payload["conversation_id"], chosen, fallback, payload["prompt"], embed_ms, qdrant_ms)
-    return _format_agy_output(chosen)
-
+    eport = ports.embed_port(default=6363) if ports is not None else 6363
+    qbase = (ports.qdrant_url(default_port=6333) if ports is not None else "http://localhost:6333").rstrip("/")
+    def_e = f"http://{os.environ.get('EMBED_SHIM_HOST', '127.0.0.1')}:{eport}/embed"
+    def_q = f"{qbase}/collections/{os.environ.get('SKILL_COLLECTION', 'claude_skills')}/points/query/groups"
+    cands, fb, e_ms, q_ms = _retrieve(p["prompt"].strip(), deadline, embed_url or def_e, qdrant_url or def_q)
+    chosen = []
+    if fb is None:
+        chosen = _filter_and_rank(cands, _load_core_skills(p["workspace_paths"], p["cwd"]), _load_blocklist())
+    _append_ledger(p["conversation_id"], chosen, fb, p["prompt"], e_ms, q_ms)
+    if not chosen:
+        return SILENCE_OUT
+    body = [f"- {c['name']} ({c['score']:.2f}) · {_compact_trigger(c['description'])} · {PULL_HINT}" for c in chosen]
+    text = "\n".join(["<skill-concierge-hints>", "Off-core skills matching this turn (fetch before improvising):",
+                      *body, "</skill-concierge-hints>"]) + "\n"
+    env = {"injectSteps": [{"systemMessage": {"systemMessage": text}}]}
+    return json.dumps(env, ensure_ascii=False) + "\n"
 
 def main() -> int:
     try:
-        raw = sys.stdin.buffer.read(MAX_STDIN_BYTES + 1)
-        out = run_hook(raw)
-    except Exception:  # noqa: BLE001 - fail-open: never disrupt agy turn
+        out = run_hook(sys.stdin.buffer.read(MAX_STDIN_BYTES + 1))
+    except Exception:  # noqa: BLE001
         out = SILENCE_OUT
     sys.stdout.write(out)
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())
