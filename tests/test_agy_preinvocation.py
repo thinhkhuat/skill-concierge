@@ -446,9 +446,33 @@ def test_score_threshold_keeps_0_50_and_drops_below(tmp_path):
         srv2.server_close()
 
 
-def test_400ms_fail_open_timeout_and_connection_errors(tmp_path):
-    # Case 1: embed server hangs past 400 ms -> hook exits 0 silently within ~0.65 s total (including Python startup).
-    srv, port, _hits = _make_mock_server(embed_delay_s=1.5)
+def test_1000ms_fail_open_timeout_and_connection_errors(tmp_path):
+    assert agy_preinvocation.TOTAL_BUDGET_S == 1.000
+    assert agy_preinvocation.MIN_REMAINING_S == 0.005
+
+    # Case 0: embed latency of 600 ms (previously dropped at 400 ms) now succeeds within 1000 ms.
+    srv_mid, port_mid, _hits_mid = _make_mock_server(
+        groups=[_group("vn-gov-docx", 0.80, "Render Vietnamese docx.")],
+        embed_delay_s=0.60,
+    )
+    try:
+        res_mid = _run_subprocess(
+            {"conversationId": "conv-mid-1", "invocationNum": 0, "lastUserInput": "Audit docx layout formatting"},
+            _base_env(tmp_path / "mid-embed", port_mid),
+        )
+        assert res_mid.returncode == 0
+        assert res_mid.stderr == ""
+        assert "vn-gov-docx (0.80)" in json.loads(res_mid.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
+        rows_mid = _read_ledger(tmp_path / "mid-embed")
+        assert len(rows_mid) == 1
+        assert rows_mid[0]["fallback"] is None
+        assert rows_mid[0]["embed_ms"] >= 500
+    finally:
+        srv_mid.shutdown()
+        srv_mid.server_close()
+
+    # Case 1: embed server hangs past 1000 ms -> hook exits 0 silently within ~1.55 s total (including Python startup).
+    srv, port, _hits = _make_mock_server(embed_delay_s=2.0)
     try:
         env = _base_env(tmp_path / "slow-embed", port)
         t0 = time.monotonic()
@@ -460,7 +484,7 @@ def test_400ms_fail_open_timeout_and_connection_errors(tmp_path):
         assert res.returncode == 0
         assert res.stdout == "{}\n"
         assert res.stderr == ""
-        assert elapsed < 0.90, f"hook exceeded fail-open budget: {elapsed:.3f}s"
+        assert elapsed < 1.55, f"hook exceeded fail-open budget: {elapsed:.3f}s"
         rows = _read_ledger(tmp_path / "slow-embed")
         assert len(rows) == 1
         assert rows[0]["fallback"] == "embed_timeout"
@@ -469,7 +493,7 @@ def test_400ms_fail_open_timeout_and_connection_errors(tmp_path):
         srv.shutdown()
         srv.server_close()
 
-    # Case 2: embed server sends headers promptly then stalls body read -> still capped at 400 ms.
+    # Case 2: embed server sends headers promptly then stalls body read -> still capped at explicit budget_s.
     srv_t, port_t, _hits_t = _make_mock_server(embed_delay_s=0.15, body_trickle_delay_s=1.5)
     try:
         t0 = time.monotonic()

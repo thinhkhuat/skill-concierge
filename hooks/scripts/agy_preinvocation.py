@@ -4,7 +4,7 @@
 Fires once per new user turn (`invocationNum == 0`, locked dedup state mirroring
 `agyseen.go`). Skips continuations, slash commands, synthetic events, subagents,
 and trivial turns with zero network I/O. Queries Option B embedder (768-dim) and
-Qdrant directly within 400 ms (skipping `_staleness_warning()`), emitting
+Qdrant directly within 1000 ms (skipping `_staleness_warning()`), emitting
 `injectSteps` protojson for off-core hits >= 0.50 (up to 4). Fails open silently.
 """
 from __future__ import annotations
@@ -30,7 +30,7 @@ except Exception:  # noqa: BLE001
 
 MAX_STDIN_BYTES, MAX_SEEN_BYTES = 256 * 1024, 4096
 SEEN_TTL_S, STALE_TMP_S, LOCK_WAIT_S, PRUNE_CAP = 7 * 24 * 3600, 3600, 0.050, 64
-TOTAL_BUDGET_S, MIN_REMAINING_S = 0.400, 0.005
+TOTAL_BUDGET_S, MIN_REMAINING_S = 1.000, 0.005
 OPTION_B_DIM, MIN_SCORE, MAX_HINTS, QDRANT_LIMIT = 768, 0.50, 4, 24
 MAX_EMBED_CHARS, MAX_TRIGGER_CHARS, HEAD_CHARS = 1500, 96, 512
 SILENCE_OUT = "{}\n"
