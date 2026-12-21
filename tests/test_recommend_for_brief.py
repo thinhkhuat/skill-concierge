@@ -195,3 +195,193 @@ def test_recommend_for_brief_semantic_mode_uses_mock_http_servers(tmp_path):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_recommend_for_brief_excludes_foreign_roots_by_default_offline(tmp_path):
+    env, home = _setup_env_fixture(tmp_path)
+    bots_dir = home / ".orca" / "bots"
+    rd_dir = bots_dir / "r-d"
+
+    _write_skill(home / ".cline" / "data" / "settings" / "skills", "memory-config", "Cline foreign memory config skill")
+    _write_skill(home / ".omp" / "agent" / "managed-skills", "pytest-harness-isolation", "OMP managed pytest harness isolation skill")
+    _write_skill(home / ".hermes" / "skills" / "devops", "hermes-only", "Hermes foreign memory config devops skill")
+    _write_skill(home / ".codex" / "skills", "codex-only", "Codex foreign memory config skill")
+    _write_skill(home / ".config" / "opencode" / "skill-concierge-skills", "opencode-only", "OpenCode foreign memory config skill")
+    _write_skill(home / ".zcode" / "skills", "zcode-only", "ZCode foreign memory config skill")
+    _write_skill(rd_dir / ".opencode" / "skills", "proj-opencode-only", "Project OpenCode foreign memory config skill")
+    # Native Orca bot `.agents/skills` shelf (mislabeled `zcode-project:` by skills_discovery when ZCODE_ROOTS=1)
+    _write_skill(rd_dir / ".agents" / "skills", "rules-check-drift", "Native Orca bot drift check memory config skill")
+    # Name collision: foreign root appears earlier than `<cwd>/.claude/skills` in SKILL_DIRS.
+    _write_skill(home / ".cline" / "data" / "settings" / "skills", "shared-check", "Foreign duplicate memory config check")
+    _write_skill(rd_dir / ".claude" / "skills", "shared-check", "Native project memory config check")
+
+    (home / ".hermes" / "config.yaml").write_text("plugins:\n  enabled: []\n", encoding="utf-8")
+    (home / ".zcode" / "cli" / "plugins").mkdir(parents=True, exist_ok=True)
+    (home / ".zcode" / "cli" / "plugins" / "installed_plugins.json").write_text(json.dumps({"plugins": []}), encoding="utf-8")
+    (home / ".zcode" / "cli" / "config.json").write_text(json.dumps({"plugins": {}}), encoding="utf-8")
+    (home / ".claude" / "plugins").mkdir(parents=True, exist_ok=True)
+    (home / ".claude" / "plugins" / "installed_plugins.json").write_text(json.dumps({"plugins": {}}), encoding="utf-8")
+    (home / ".claude" / "settings.json").write_text(json.dumps({"enabledPlugins": {}}), encoding="utf-8")
+    (home / ".claude.json").write_text(json.dumps({"projects": {}}), encoding="utf-8")
+
+    env.update(
+        XDG_CONFIG_HOME=str(home / ".config"),
+        SKILL_HERMES_HOME=str(home / ".hermes"),
+        SKILL_HERMES_CONFIG=str(home / ".hermes" / "config.yaml"),
+        SKILL_OPENCODE_HOME=str(home / ".config" / "opencode"),
+        SKILL_ZCODE_INSTALLED_PLUGINS=str(home / ".zcode" / "cli" / "plugins" / "installed_plugins.json"),
+        SKILL_ZCODE_CONFIG=str(home / ".zcode" / "cli" / "config.json"),
+        SKILL_INSTALLED_PLUGINS=str(home / ".claude" / "plugins" / "installed_plugins.json"),
+        SKILL_CLAUDE_SETTINGS=str(home / ".claude" / "settings.json"),
+        SKILL_CLAUDE_PROJECTS_FILE=str(home / ".claude.json"),
+        SKILL_CODEX_ROOTS="1",
+        SKILL_OMP_ROOTS="1",
+        SKILL_ZCODE_ROOTS="1",
+        SKILL_CLINE_ROOTS="1",
+        SKILL_OPENCODE_ROOTS="1",
+        SKILL_HERMES_ROOTS="1",
+    )
+
+    default_res = subprocess.run(
+        [
+            sys.executable, str(SCRIPT),
+            "--goal", "memory config pytest harness isolation shared check drift",
+            "--bot", "r-d",
+            "--top-k", "10",
+            "--offline",
+        ],
+        cwd=str(rd_dir), env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert default_res.returncode == 0, default_res.stderr + default_res.stdout
+    default_data = json.loads(default_res.stdout)
+    by_name = {row["name"]: row for row in default_data["results"]}
+    for bad in (
+        "memory-config",
+        "pytest-harness-isolation",
+        "hermes-only",
+        "codex-only",
+        "opencode-only",
+        "zcode-only",
+        "proj-opencode-only",
+    ):
+        assert bad not in by_name
+    assert "rules-check-drift" in by_name
+    assert by_name["shared-check"]["scope"] == f"project:{rd_dir / '.claude' / 'skills'}"
+    assert ".cline" not in by_name["shared-check"]["path"]
+    assert default_data["include_foreign"] is False
+
+    foreign_res = subprocess.run(
+        [
+            sys.executable, str(SCRIPT),
+            "--goal", "memory config pytest harness isolation shared check drift",
+            "--bot", "r-d",
+            "--top-k", "15",
+            "--include-foreign",
+            "--offline",
+        ],
+        cwd=str(rd_dir), env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert foreign_res.returncode == 0, foreign_res.stderr + foreign_res.stdout
+    foreign_data = json.loads(foreign_res.stdout)
+    assert foreign_data["include_foreign"] is True
+    f_by_name = {row["name"]: row for row in foreign_data["results"]}
+    assert "memory-config" in f_by_name
+    assert "pytest-harness-isolation" in f_by_name
+    # Native copy still wins name collision even in --include-foreign mode.
+    assert f_by_name["shared-check"]["scope"] == f"project:{rd_dir / '.claude' / 'skills'}"
+    assert ".cline" not in f_by_name["shared-check"]["path"]
+
+
+def test_recommend_for_brief_semantic_filters_foreign_and_sends_qdrant_filter(tmp_path):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+
+    env, _home = _setup_env_fixture(tmp_path)
+    captured_payloads: list[dict] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            if self.path == "/embed":
+                resp = {"vector": [0.1] * 768}
+            else:
+                captured_payloads.append(body)
+                resp = {
+                    "result": {
+                        "groups": [
+                            {"id": "memory-config", "hits": [{"score": 0.96, "payload": {"name": "memory-config", "description": "c", "scope": "cline-personal", "tier": "installed", "path": "/Users/u/.cline/data/settings/skills/memory-config/SKILL.md"}}]},
+                            {"id": "pytest-harness-isolation", "hits": [{"score": 0.94, "payload": {"name": "pytest-harness-isolation", "description": "o", "scope": "omp-managed", "tier": "installed", "path": "/Users/u/.omp/agent/managed-skills/pytest-harness-isolation/SKILL.md"}}]},
+                            {"id": "dup-skill", "hits": [{"score": 0.93, "payload": {"name": "dup-skill", "description": "f", "scope": "cline-personal", "tier": "installed", "path": "/Users/u/.cline/data/settings/skills/dup-skill/SKILL.md"}}]},
+                            {"id": "dup-skill", "hits": [{"score": 0.71, "payload": {"name": "dup-skill", "description": "n", "scope": "personal", "tier": "installed", "path": "/Users/u/.claude/skills/dup-skill/SKILL.md"}}]},
+                            {"id": "proj-opencode", "hits": [{"score": 0.90, "payload": {"name": "proj-opencode", "description": "op", "scope": "opencode-project:/repo/.opencode/skills", "tier": "installed", "path": ""}}]},
+                            {"id": "proj-zcode", "hits": [{"score": 0.89, "payload": {"name": "proj-zcode", "description": "zc", "scope": "zcode-project:/repo/.zcode/skills", "tier": "installed", "path": ""}}]},
+                            {"id": "sneaky-opencode", "hits": [{"score": 0.88, "payload": {"name": "sneaky-opencode", "description": "sn", "scope": "personal", "tier": "installed", "path": "/Users/u/.config/opencode/skill-concierge-skills/sneaky-opencode/SKILL.md"}}]},
+                            {"id": "rules-check-drift", "hits": [{"score": 0.74, "payload": {"name": "rules-check-drift", "description": "rd", "scope": "zcode-project:/Users/u/.orca/bots/r-d/.agents/skills", "tier": "installed", "path": ""}}]},
+                            {"id": "mnemosyne-ops", "hits": [{"score": 0.70, "payload": {"name": "mnemosyne-ops", "description": "m", "scope": "personal", "tier": "installed", "path": "/Users/u/.claude/skills/mnemosyne-ops/SKILL.md"}}]},
+                        ]
+                    }
+                }
+            raw = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, fmt, *args):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        res_default = subprocess.run(
+            [
+                sys.executable, str(SCRIPT),
+                "--goal", "audit memory config and drift",
+                "--bot", "r-d",
+                "--top-k", "5",
+                "--qdrant-url", f"http://127.0.0.1:{port}",
+                "--embed-port", str(port),
+            ],
+            env=env, capture_output=True, text=True, timeout=30,
+        )
+        assert res_default.returncode == 0, res_default.stderr + res_default.stdout
+        d_def = json.loads(res_default.stdout)
+        def_by_name = {r["name"]: r for r in d_def["results"]}
+        assert set(def_by_name) == {"mnemosyne-ops", "rules-check-drift", "dup-skill"}
+        assert def_by_name["dup-skill"]["scope"] == "personal"
+        assert def_by_name["dup-skill"]["path"] == "/Users/u/.claude/skills/dup-skill/SKILL.md"
+        assert d_def["include_foreign"] is False
+        must_not = captured_payloads[0]["filter"]["must_not"]
+        assert {"key": "tier", "match": {"value": "external"}} in must_not
+        scope_clauses = [c for c in must_not if c.get("key") == "scope"]
+        assert len(scope_clauses) == 1
+        excluded = set(scope_clauses[0]["match"]["any"])
+        assert {"cline-personal", "omp-managed", "hermes-personal", "codex-plugin", "opencode-personal", "zcode-personal", "zcode-plugin", "dsh-personal", "commandcode-personal"} <= excluded
+
+        res_foreign = subprocess.run(
+            [
+                sys.executable, str(SCRIPT),
+                "--goal", "audit memory config and drift",
+                "--bot", "r-d",
+                "--top-k", "10",
+                "--include-foreign",
+                "--qdrant-url", f"http://127.0.0.1:{port}",
+                "--embed-port", str(port),
+            ],
+            env=env, capture_output=True, text=True, timeout=30,
+        )
+        assert res_foreign.returncode == 0, res_foreign.stderr + res_foreign.stdout
+        d_for = json.loads(res_foreign.stdout)
+        assert d_for["include_foreign"] is True
+        must_not_for = captured_payloads[1]["filter"]["must_not"]
+        assert all(c.get("key") != "scope" for c in must_not_for)
+        for_by_name = {r["name"]: r for r in d_for["results"]}
+        assert "pytest-harness-isolation" in for_by_name
+        assert for_by_name["dup-skill"]["scope"] == "personal"
+    finally:
+        srv.shutdown()
+        srv.server_close()

@@ -5,6 +5,12 @@ Ranks skills for a delegated task goal using semantic search (Option B
 `embeddinggemma-2:270m` 768-dim via local index owner) when online, or
 deterministic lexical scoring over discovered skills when `--offline` or offline,
 combined with per-bot role ranking (`orca_bots.apply_bot_role_ranking`).
+
+By default, cross-harness foreign skill roots (`.hermes`, `.omp`, `.codex`,
+`.opencode`, `.cline`, `.cursor`, `.zcode`, `.dsh`, `.ohdsh`, `.commandcode`)
+are excluded so native Claude/Pi/Antigravity/Orca roots win cleanly; pass
+`--include-foreign` to opt into cross-harness roots (native paths still win on
+name collisions).
 """
 from __future__ import annotations
 
@@ -25,6 +31,130 @@ if str(ENGINE) not in sys.path:
 from skill_search import orca_bots, ports, skills_discovery  # noqa: E402
 
 _WORD_RE = re.compile(r"[a-z0-9]+")
+
+_FOREIGN_HARNESSES = frozenset(
+    {
+        "codex",
+        "commandcode",
+        "omp",
+        "zcode",
+        "dsh",
+        "cline",
+        "opencode",
+        "hermes",
+        "cursor",
+    }
+)
+_FOREIGN_EXACT_SCOPES = frozenset(
+    {
+        "codex-personal",
+        "codex-plugin",
+        "commandcode-personal",
+        "omp-personal",
+        "omp-managed",
+        "omp-plugin",
+        "zcode-personal",
+        "zcode-plugin",
+        "dsh-personal",
+        "cline-personal",
+        "opencode-personal",
+        "hermes-personal",
+        "hermes-plugin",
+        "cursor-personal",
+        "cursor-plugin",
+    }
+)
+_FOREIGN_PATH_SEGMENTS = frozenset(
+    {
+        ".hermes",
+        ".omp",
+        ".codex",
+        ".opencode",
+        ".cline",
+        ".cursor",
+        ".zcode",
+        ".dsh",
+        ".ohdsh",
+        ".commandcode",
+    }
+)
+_FOREIGN_PATH_PAIRS = ((".config", "opencode"),)
+
+
+def _has_foreign_path(raw_path: str) -> bool:
+    if not raw_path:
+        return False
+    parts = tuple(p.lower() for p in Path(os.path.expanduser(raw_path)).parts)
+    if any(p in _FOREIGN_PATH_SEGMENTS for p in parts):
+        return True
+    for idx in range(len(parts) - 1):
+        if parts[idx : idx + 2] in _FOREIGN_PATH_PAIRS:
+            return True
+    return False
+
+
+def _is_orca_agents_scope(scope: str) -> bool:
+    """True when `zcode-project:` indexes an Orca bot `.agents/skills` shelf.
+
+    `skills_discovery._scope_for()` assigns `zcode-project:` to `<cwd>/.agents/skills`
+    whenever `ZCODE_ROOTS=1`, so live Orca bot shelves appear under that prefix.
+    """
+    head, sep, root = scope.partition(":")
+    if not (sep and head == "zcode-project" and root):
+        return False
+    parts = Path(os.path.expanduser(root)).parts
+    if len(parts) < 4 or tuple(p.lower() for p in parts[-2:]) != (".agents", "skills"):
+        return False
+    if len(parts) >= 5 and tuple(p.lower() for p in parts[-5:-3]) == (".orca", "bots"):
+        return True
+    try:
+        bots_root = os.path.realpath(orca_bots.default_bots_dir())
+        root_real = os.path.realpath(os.path.expanduser(root))
+        rel = Path(root_real).relative_to(bots_root)
+        return len(rel.parts) == 3 and rel.parts[1:] == (".agents", "skills")
+    except (OSError, ValueError):
+        return False
+
+
+def _is_foreign_root(scope: str, path: str = "") -> bool:
+    sc = str(scope or "").strip()
+    if _has_foreign_path(str(path or "")):
+        return True
+    if not sc:
+        return False
+    if sc in _FOREIGN_EXACT_SCOPES:
+        return True
+    head, sep, root = sc.partition(":")
+    if sep and head != "catalog" and _has_foreign_path(root):
+        return True
+    if head == "zcode-project" and _is_orca_agents_scope(sc):
+        return False
+    prefix = head.split("-", 1)[0].lower()
+    return prefix in _FOREIGN_HARNESSES and (head == prefix or "-" in head)
+
+
+def _is_foreign_skill(row: dict) -> bool:
+    return _is_foreign_root(str(row.get("scope") or ""), str(row.get("path") or ""))
+
+
+def _dedupe_prefer_native(rows: list[dict]) -> list[dict]:
+    """Keep one row per skill name, preferring native roots over foreign caches, then higher score."""
+    best: dict[str, dict] = {}
+    for row in rows:
+        name = str(row.get("name") or "")
+        if not name:
+            continue
+        cur = best.get(name)
+        if cur is None:
+            best[name] = row
+            continue
+        cur_foreign = _is_foreign_skill(cur)
+        row_foreign = _is_foreign_skill(row)
+        if cur_foreign and not row_foreign:
+            best[name] = row
+        elif cur_foreign == row_foreign and float(row.get("score", 0.0)) > float(cur.get("score", 0.0)):
+            best[name] = row
+    return list(best.values())
 
 
 def _load_blocklist() -> set[str]:
@@ -55,28 +185,73 @@ def _tokens(text: str) -> set[str]:
     return {w for w in _WORD_RE.findall(text.lower()) if len(w) > 1}
 
 
-def _discover_candidates(include_external: bool) -> list[dict]:
+def _build_candidate(skill: dict, scope: str) -> dict:
+    is_ext = bool(skill.get("external") or scope.startswith("catalog:"))
+    return {
+        "name": str(skill.get("name") or ""),
+        "description": str(skill.get("description") or ""),
+        "scope": scope,
+        "tier": "external" if is_ext else "installed",
+        "origin": "external" if is_ext else scope.split(":", 1)[0].split("-", 1)[0],
+        "path": str(skill.get("path") or ""),
+    }
+
+
+def _discover_candidates(include_external: bool, include_foreign: bool = False) -> list[dict]:
     rows: list[dict] = []
-    seen: set[str] = set()
-    for skill in skills_discovery.discover_skills():
-        scope = str(skill.get("scope") or "personal")
-        name = str(skill.get("name") or "")
-        if not name or name in seen:
+    by_name: dict[str, int] = {}
+    seen_real: set[str] = set()
+
+    for p in skills_discovery.discover_skill_paths():
+        scope = skills_discovery._scope_for(p)
+        is_foreign = _is_foreign_root(scope, str(p))
+        if is_foreign and not include_foreign:
             continue
-        is_ext = bool(skill.get("external") or scope.startswith("catalog:"))
-        if is_ext and not include_external:
+        skill = skills_discovery.parse_skill(p)
+        if not skill or not skill["name"]:
             continue
-        seen.add(name)
-        rows.append(
-            {
-                "name": name,
-                "description": str(skill.get("description") or ""),
-                "scope": scope,
-                "tier": "external" if is_ext else "installed",
-                "origin": "external" if is_ext else scope.split(":", 1)[0].split("-", 1)[0],
-                "path": str(skill.get("path") or ""),
-            }
-        )
+        if scope == "claude-synced":
+            skill["name"] = f"{skills_discovery.SYNCED_NAMESPACE}:{skill['name']}"
+        row = _build_candidate(skill, scope)
+        name = row["name"]
+        if not name:
+            continue
+        idx = by_name.get(name)
+        if idx is None:
+            by_name[name] = len(rows)
+            rows.append(row)
+        elif _is_foreign_skill(rows[idx]) and not is_foreign:
+            rows[idx] = row
+        else:
+            continue
+        if not is_foreign and skills_discovery._project_scope_root(scope) is None:
+            try:
+                seen_real.add(os.path.realpath(row["path"]))
+            except OSError:
+                pass
+
+    if include_external:
+        for skill in skills_discovery._catalog_skills():
+            scope = str(skill.get("scope") or "")
+            raw_path = str(skill.get("path") or "")
+            is_foreign = _is_foreign_root(scope, raw_path)
+            if is_foreign and not include_foreign:
+                continue
+            try:
+                if os.path.realpath(raw_path) in seen_real:
+                    continue
+            except OSError:
+                pass
+            row = _build_candidate(skill, scope)
+            name = row["name"]
+            if not name:
+                continue
+            idx = by_name.get(name)
+            if idx is None:
+                by_name[name] = len(rows)
+                rows.append(row)
+            elif _is_foreign_skill(rows[idx]) and not is_foreign:
+                rows[idx] = row
     return rows
 
 
@@ -85,6 +260,7 @@ def _semantic_candidates(
     *,
     limit: int,
     include_external: bool,
+    include_foreign: bool = False,
     qdrant_url: str | None = None,
     embed_port: int | None = None,
     timeout: float = 2.0,
@@ -112,8 +288,13 @@ def _semantic_candidates(
             "limit": limit,
             "with_payload": ["name", "description", "scope", "tier", "path"],
         }
+        must_not: list[dict] = []
         if not include_external:
-            payload["filter"] = {"must_not": [{"key": "tier", "match": {"value": "external"}}]}
+            must_not.append({"key": "tier", "match": {"value": "external"}})
+        if not include_foreign:
+            must_not.append({"key": "scope", "match": {"any": sorted(_FOREIGN_EXACT_SCOPES)}})
+        if must_not:
+            payload["filter"] = {"must_not": must_not}
         qreq = urllib.request.Request(
             f"{q_url}/collections/{collection}/points/query/groups",
             data=json.dumps(payload).encode("utf-8"),
@@ -150,11 +331,16 @@ def _semantic_candidates(
         return None
 
 
-def _lexical_candidates(goal: str, include_external: bool, bot_ctx: dict | None = None) -> list[dict]:
+def _lexical_candidates(
+    goal: str,
+    include_external: bool,
+    include_foreign: bool = False,
+    bot_ctx: dict | None = None,
+) -> list[dict]:
     g_tokens = _tokens(goal)
     tiers = (bot_ctx or {}).get("tiers") or {}
     rows: list[dict] = []
-    for item in _discover_candidates(include_external=include_external):
+    for item in _discover_candidates(include_external=include_external, include_foreign=include_foreign):
         name = item["name"]
         bare = name.split(":", 1)[1] if ":" in name else name
         n_tokens = _tokens(bare)
@@ -178,6 +364,7 @@ def recommend_for_brief(
     bot: str | None = None,
     top_k: int = 5,
     include_external: bool = False,
+    include_foreign: bool = False,
     offline: bool = False,
     qdrant_url: str | None = None,
     embed_port: int | None = None,
@@ -208,17 +395,28 @@ def recommend_for_brief(
     if not offline:
         candidates = _semantic_candidates(
             goal,
-            limit=max(20, top_k * 4),
+            limit=max(40, top_k * 8),
             include_external=include_external,
+            include_foreign=include_foreign,
             qdrant_url=qdrant_url,
             embed_port=embed_port,
         )
         if candidates is not None:
             backend = "semantic"
     if candidates is None:
-        candidates = _lexical_candidates(goal, include_external=include_external, bot_ctx=bot_ctx)
+        candidates = _lexical_candidates(
+            goal,
+            include_external=include_external,
+            include_foreign=include_foreign,
+            bot_ctx=bot_ctx,
+        )
 
-    filtered = [row for row in candidates if not _is_blocked(row["name"], blocked)]
+    filtered = [
+        row
+        for row in candidates
+        if not _is_blocked(row["name"], blocked) and (include_foreign or not _is_foreign_skill(row))
+    ]
+    filtered = _dedupe_prefer_native(filtered)
     if bot_name:
         ranked = orca_bots.apply_bot_role_ranking(filtered, bot_name, min_score=0.20)
     else:
@@ -237,6 +435,7 @@ def recommend_for_brief(
         "embed_model": env_model,
         "option_b_compliant": True,
         "backend": backend,
+        "include_foreign": bool(include_foreign),
         "recommended_skills": names,
         "compile_brief_args": compile_args,
         "results": chosen,
@@ -253,6 +452,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--bot", default="", help="Target Orca bot slug (e.g. r-d, builder, butler)")
     ap.add_argument("--top-k", type=int, default=5, help="Maximum skills to recommend")
     ap.add_argument("--include-external", action="store_true", help="Include external/ondemand catalog skills")
+    ap.add_argument(
+        "--include-foreign",
+        action="store_true",
+        help="Include cross-harness foreign skill roots (.hermes, .omp, .codex, .opencode, .cline, .cursor, .zcode, .dsh, .commandcode)",
+    )
     ap.add_argument("--offline", action="store_true", help="Use deterministic lexical+role fallback without live Qdrant/embed")
     ap.add_argument("--qdrant-url", default=None, help="Override Qdrant URL")
     ap.add_argument("--embed-port", type=int, default=None, help="Override local index-owner embed port")
@@ -264,6 +468,7 @@ def main(argv: list[str] | None = None) -> int:
         bot=args.bot or None,
         top_k=args.top_k,
         include_external=args.include_external,
+        include_foreign=args.include_foreign,
         offline=args.offline,
         qdrant_url=args.qdrant_url,
         embed_port=args.embed_port,
