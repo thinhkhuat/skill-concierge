@@ -26,10 +26,11 @@ def _fake_embed(texts):
     return out
 
 
-def _skill_file(folder: Path, name: str, desc: str = "d") -> Path:
+def _skill_file(folder: Path, name: str, desc: str = "d", body: str = "") -> Path:
     folder.mkdir(parents=True, exist_ok=True)
     f = folder / "SKILL.md"
-    f.write_text(f"---\nname: {name}\ndescription: {desc}\n---\n\n# {name}\n\nbody of {name}\n")
+    f.write_text(f"---\nname: {name}\ndescription: {desc}\n---\n\n# {name}\n\n"
+                 f"{body or f'body of {name}'}\n")
     return f
 
 
@@ -131,11 +132,39 @@ DENIED_PLAYBOOKS = ["babysit", "worktree-cleanup", "pause-safely", "session-pick
                     "opening-a-pr", "autonomous-run", "bug-fix", "feature"]
 
 
+# Short excerpts of upstream arena: the sentences the fleet rules rewrite, and as served.
+ARENA_LINES = [
+    "3. Pick the runners from the `arena runners` line in the pstack model configuration "
+    "(`.pstack/models.json`), by default `fable high`, `opus high`, and `inherit-parent`. "
+    "Families are `fable`, the other Claude models, and each other vendor's models.",
+    "4. Give each candidate its own output location (a git worktree where possible, otherwise "
+    "`/tmp/arena-<slug>/candidate-<n>/`).",
+    "Spawn one judge from the `arena cross-judge pool` line in the pstack model configuration "
+    "(`.pstack/models.json`), by default `opus high`, `inherit-parent`. The judge is never from "
+    "the parent's vendor, and Fable counts as Claude for that check.",
+]
+SERVED_ARENA_LINES = [
+    "3. Pick the runners from the `arena runners` line in `~/.config/pstack-orca/models.json`. "
+    "If that file is missing or has no `arena runners` line, stop with an error; never default "
+    "to `Fable`. Families are the Claude models and each other "
+    "vendor's models; `Fable` is never a substitute.",
+    "4. Give each candidate its own output location (a git worktree where possible, otherwise "
+    "`$ORCA_CHAT_SCRATCH_DIR/arena-<slug>/candidate-<n>/`, quoted because it can hold spaces, "
+    "never `/tmp`; stop with an error if that variable is unset).",
+    "Spawn one judge from the `arena cross-judge pool` line in "
+    "`~/.config/pstack-orca/models.json`. If that file is missing or has no "
+    "`arena cross-judge pool` line, stop with an error instead of picking a default. The judge is never "
+    "from the parent's vendor, and Fable counts as Claude for that check (`Fable` itself runs "
+    "only on Thinh's explicit order).",
+]
+
+
 def _upstream(tmp_path) -> Path:
     """A fake pstack-orca snapshot under a hash-like directory name."""
     root = tmp_path / "plugins" / "posaune0423.pstack-orca" / "0badc0ffee"
     for n in ORDERED_PRINCIPLES + ORDERED_WORKFLOWS + DENIED_SKILLS:
-        _skill_file(root / "skills" / n, n, desc=f"Apply when you need {n}.")
+        _skill_file(root / "skills" / n, n, desc=f"Apply when you need {n}.",
+                    body="\n".join(ARENA_LINES) if n == "arena" else "")
     playbooks = root / "skills" / "poteto-mode" / "playbooks"
     playbooks.mkdir(parents=True, exist_ok=True)
     for n in ORDERED_PLAYBOOKS + DENIED_PLAYBOOKS:
@@ -309,9 +338,13 @@ def test_an_unreadable_catalog_config_still_means_unknown_intent(tmp_path, monke
 BANNER_LINES = [
     "> **Fleet rules for this pstack-orca text:** spawn Orca workers only with `orca-spawn-worker` "
     "(never raw `worker-start`); follow `~/.config/pstack-orca/models.json` within the fleet tier "
-    "locks (no `Fable`, `Carbon` or `Luna`).",
+    "locks (no `Fable`, `Carbon` or `Luna`). If that file or the role you need is missing, stop "
+    "with an error instead of using a plugin default. No default, fallback, `auto` or "
+    "`inherit-parent` entry may lead to `Fable`: only Thinh's own order runs it.",
     "> Send non-trivial blind reviews to `bot:Validator` Home Chat; open a PR only on Thinh's "
-    "explicit order. These two lines override the text below.",
+    "explicit order. Load another pstack-orca skill it names with `get_skill`, not from its file, "
+    "and write no scratch under `/tmp`. These two lines override the text below and every file it "
+    "points to.",
 ]
 
 
@@ -350,7 +383,8 @@ def test_get_skill_reads_the_live_snapshot_not_the_indexed_path(tmp_path, monkey
     server.build_index()
     new = root.with_name("feedface")
     shutil.copytree(root, new)                       # Orca updates: a new folder, old one kept
-    _skill_file(new / "skills" / "arena", "arena", desc="updated upstream")
+    _skill_file(new / "skills" / "arena", "arena", desc="updated upstream",
+                body="\n".join(ARENA_LINES))
     cmd.write_text(f"#!/bin/sh\nprintf '%s\\n' '{new}'\n")
     text = server.get_skill("pstack-orca:arena")
     assert "description: updated upstream" in text
@@ -555,3 +589,45 @@ def test_the_engine_build_id_moves_when_the_source_module_changes(tmp_path, monk
     edited.write_bytes(Path(pstack_orca.__file__).read_bytes() + b"\n# edited\n")
     monkeypatch.setattr(pstack_orca, "__file__", str(edited))
     assert server._engine_build() != before
+
+
+# --- arena: no Fable default, no /tmp --------------------------------------
+
+def _serve(tmp_path, monkeypatch, folder: str, lines: list[str], ask: str):
+    """(served text, upstream file) after putting `lines` into the upstream skill `folder`."""
+    root = _upstream(tmp_path)
+    file = _skill_file(root / "skills" / folder, folder, body="\n".join(lines))
+    _resolver(tmp_path, monkeypatch, root)
+    server.build_index()
+    return server.get_skill(ask), file
+
+
+@pytest.mark.parametrize("ask", ["pstack-orca:arena", "arena"])
+def test_arena_is_served_without_a_fable_default_or_tmp(tmp_path, monkeypatch, index, ask):
+    text, _ = _serve(tmp_path, monkeypatch, "arena", ARENA_LINES, ask)
+    _assert_bannered(text)
+    served = text.split("\n")
+    for line in SERVED_ARENA_LINES:
+        assert line in served
+    assert "by default" not in text
+    assert "/tmp/arena-" not in text
+
+
+def test_a_body_without_rewrites_is_served_as_upstream_wrote_it(tmp_path, monkeypatch, index):
+    text, file = _serve(tmp_path, monkeypatch, "interrogate", ARENA_LINES,
+                        "pstack-orca:interrogate")
+    _assert_bannered(text)
+    assert text.endswith(file.read_text().split("\n---\n", 1)[1])
+
+
+@pytest.mark.parametrize("lines", [
+    [*ARENA_LINES[:2], ARENA_LINES[2].replace("`opus high`, `inherit-parent`",
+                                              "`opus xhigh` and `inherit-parent`")],
+    [*ARENA_LINES, "Send the hardest candidate to fable."],
+    [*ARENA_LINES, "Write candidates under `/tmp/arena/`."],
+], ids=["reworded-default", "new-fable-mention", "new-tmp-path"])
+def test_arena_is_refused_when_upstream_wording_escapes_the_rewrites(
+        tmp_path, monkeypatch, index, lines):
+    text, _ = _serve(tmp_path, monkeypatch, "arena", lines, "pstack-orca:arena")
+    assert set(json.loads(text)) == {"error"}
+    assert "not served" in json.loads(text)["error"]
