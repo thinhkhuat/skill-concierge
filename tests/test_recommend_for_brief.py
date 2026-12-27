@@ -409,3 +409,55 @@ def test_recommend_for_brief_gives_no_path_for_a_live_pstack_orca_row(tmp_path):
     rows = {row["name"]: row for row in json.loads(res.stdout)["results"]}
     assert rows["pstack-orca:hillclimb"]["path"] == ""
     assert all(row["path"] for name, row in rows.items() if not name.startswith("pstack-orca:"))
+
+
+def test_recommend_for_brief_live_index_gives_no_path_for_a_pstack_orca_row(tmp_path):
+    """Same rule as the offline test above, on the branch that reads rows from the live index."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+
+    env, _home = _setup_env_fixture(tmp_path)
+    indexed = [
+        ("pstack-orca:hillclimb", "catalog:pstack-orca", "external", "/snapshot/playbooks/hillclimb.md"),
+        ("mnemosyne-ops", "personal", "installed", "/home/u/.claude/skills/mnemosyne-ops/SKILL.md"),
+    ]
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            if self.path == "/embed":
+                resp = {"vector": [0.1] * 768}
+            else:
+                resp = {"result": {"groups": [
+                    {"id": name, "hits": [{"score": 0.8, "payload": {
+                        "name": name, "description": "d", "scope": scope, "tier": tier, "path": path}}]}
+                    for name, scope, tier, path in indexed]}}
+            raw = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, fmt, *args):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        res = subprocess.run(
+            [sys.executable, str(SCRIPT), "--goal", "hillclimb improve one measurable metric",
+             "--bot", "r-d", "--top-k", "5", "--include-external",
+             "--qdrant-url", f"http://127.0.0.1:{port}", "--embed-port", str(port)],
+            env=env, capture_output=True, text=True, timeout=30,
+        )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert res.returncode == 0, res.stderr + res.stdout
+    data = json.loads(res.stdout)
+    assert data["backend"] == "semantic"
+    rows = {row["name"]: row for row in data["results"]}
+    assert rows["pstack-orca:hillclimb"]["path"] == ""
+    assert rows["mnemosyne-ops"]["path"] == "/home/u/.claude/skills/mnemosyne-ops/SKILL.md"

@@ -440,8 +440,11 @@ def _disk_signature() -> dict:
     # ponytail: full re-parse per call; if search latency ever measures as a problem,
     # cache the signature in-process and recompute only on a cheap count/mtime tripwire.
     by_name = {}
-    for s in discover_skills():
-        by_name[s["name"]] = _content_hash(_skill_text(s))
+    # ADR-0102: the live pstack-orca source is left out of the comparison, both when the manifest
+    # is written and when it is checked.
+    with pstack_orca.left_out():
+        for s in discover_skills():
+            by_name[s["name"]] = _content_hash(_skill_text(s))
     h = hashlib.md5()
     for name in sorted(by_name):
         h.update(f"{name}:{by_name[name]}".encode())
@@ -462,8 +465,9 @@ def _engine_build() -> str:
     "we are different builds" (restart), instead of blaming the disk for both.
 
     Only these three modules are hashed because only they can move the parsed text:
-    `_disk_signature` depends on `discover_skills()` (skills_discovery, and pstack_orca for its
-    allowlist and playbook parser) and on `_skill_text`/`_content_hash` (this module). If skill
+    `_disk_signature` depends on `discover_skills()` (skills_discovery) and on
+    `_skill_text`/`_content_hash` (this module); pstack_orca is hashed too, because its allowlist
+    and playbook parser decide what the index holds. If skill
     parsing ever moves to another module, add it here or the id silently stops discriminating
     and this bug returns with no test failure.
     """

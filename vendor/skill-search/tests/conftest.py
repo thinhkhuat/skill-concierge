@@ -131,6 +131,10 @@ os.environ.setdefault("SKILL_FINDABILITY", "0")
 # ADR-0102: the pstack-orca source asks `~/.local/bin/pstack-orca-root` for the operator's live Orca
 # snapshot. Forced off so no test indexes it; the source's own tests turn it on with a fake resolver.
 os.environ["SKILL_PSTACK_ORCA"] = "0"
+# build_index() writes the chain-hint sidecar (ADR-0029). Forced, so no test and no subprocess it
+# starts writes the operator's live ~/.claude/skill-concierge/next-skills.json; each test then gets
+# its own copy below.
+os.environ["SKILL_CONCIERGE_NEXT_SKILLS"] = os.path.join(_TMP, "next-skills.json")
 
 # Imported ONLY AFTER the env pinning above: skills_discovery reads several
 # seams (SKILL_CONCIERGE_CATALOG_ROOTS included) at MODULE IMPORT time, so an
@@ -165,6 +169,14 @@ def _drop_test_collections():
             server._qdrant.delete_collection(c)
         except Exception:
             pass
+
+
+@pytest.fixture(autouse=True)
+def _own_chain_sidecar(tmp_path, monkeypatch):
+    from skill_search import server
+    own = tmp_path / "next-skills.json"
+    monkeypatch.setenv("SKILL_CONCIERGE_NEXT_SKILLS", str(own))     # subprocesses
+    monkeypatch.setattr(server, "NEXT_SKILLS_PATH", own)            # read once, at import
 
 
 @pytest.fixture(autouse=True)

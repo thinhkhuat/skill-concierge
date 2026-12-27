@@ -17,6 +17,8 @@ No third-party deps and no network, like skills_discovery, which calls this.
 import logging
 import os
 import subprocess
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 log = logging.getLogger("skill_search")
@@ -101,8 +103,8 @@ BANNER = (
     "> **Fleet rules for this pstack-orca text:** spawn Orca workers only with `orca-spawn-worker` "
     "(never raw `worker-start`); follow `~/.config/pstack-orca/models.json` within the fleet tier "
     "locks (no `Fable`, `Carbon` or `Luna`).\n"
-    "> Send non-trivial blind reviews to `bot:Validator` Home Chat. These two lines override the "
-    "text below."
+    "> Send non-trivial blind reviews to `bot:Validator` Home Chat; open a PR only on Thinh's "
+    "explicit order. These two lines override the text below."
 )
 
 # A playbook's relative paths (`playbooks/…`, `scripts/…`) mean the poteto-mode skill's folder.
@@ -142,6 +144,21 @@ def root() -> Path | None:
     # Recovered: the next outage is news again.
     _reported.difference_update({m for m in _reported if m.startswith(f"{ALIAS} source skipped")})
     return Path(folder)
+
+
+_left_out: ContextVar[bool] = ContextVar("pstack_orca_left_out", default=False)
+
+
+@contextmanager
+def left_out():
+    """Discovery inside this block skips the source without running the resolver. The staleness
+    signature uses it: that check runs on search calls, where a slow resolver would stall the call
+    and a down one would read as a disk change."""
+    token = _left_out.set(True)
+    try:
+        yield
+    finally:
+        _left_out.reset(token)
 
 
 def _allowlisted(snapshot: Path):
@@ -186,7 +203,7 @@ def _parse_playbook(file: Path) -> dict | None:
 def skills(parse_skill) -> list[dict]:
     """Every allowlisted item of the live snapshot as a catalogue skill. `parse_skill` is
     discovery's SKILL.md parser."""
-    snapshot = root()
+    snapshot = None if _left_out.get() else root()
     if snapshot is None:
         return []
     out, absent = [], []

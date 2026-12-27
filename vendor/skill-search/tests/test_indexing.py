@@ -712,3 +712,10 @@ def test_staleness_warning_error_fails_open_without_caching(tmp_path, monkeypatc
     assert server._staleness_warning() is None
     warn = server._staleness_warning()
     assert warn is not None and "changed on disk" in warn
+
+
+def test_the_suite_never_points_at_the_operators_chain_sidecar(tmp_path):
+    """build_index() writes this file, so every test gets its own copy (conftest)."""
+    own = tmp_path / "next-skills.json"
+    assert server.NEXT_SKILLS_PATH == own
+    assert os.environ["SKILL_CONCIERGE_NEXT_SKILLS"] == str(own)     # subprocesses inherit it

@@ -1186,11 +1186,17 @@ def _cache_plugin_key(path) -> str | None:
     return None
 
 
+# `plugin@marketplace` ids the off-switch below never takes out of a cache: the owner keeps them on
+# his always-on list and another harness enables them (ADR-0102). A named list, because "whatever
+# another harness enables" would keep pstack, which Codex still enables.
+CLAUDE_OFF_SWITCH_EXEMPT = frozenset({"palate@palate"})
+
+
 def _without_claude_disabled(paths: list[Path]) -> list[Path]:
     """`paths` minus every plugin-cache file whose plugin Claude's settings switch off."""
     if not SKILL_PLUGIN_DISABLE_EVERYWHERE:
         return paths
-    off = _layered_plugin_exclusions()
+    off = _layered_plugin_exclusions() - CLAUDE_OFF_SWITCH_EXEMPT
     return [p for p in paths if _cache_plugin_key(p) not in off] if off else paths
 
 

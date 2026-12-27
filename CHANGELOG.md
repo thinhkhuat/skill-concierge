@@ -5,6 +5,8 @@ All notable changes to **skill-concierge**. Format loosely follows
 
 ## [Unreleased]
 
+## [0.79.0] - 2026-12-28
+
 ### Added
 
 - **Curated live `pstack-orca` source ([ADR-0102](docs/adr/0102-live-pstack-orca-source-and-claude-disable-everywhere.md)).**
@@ -16,7 +18,8 @@ All notable changes to **skill-concierge**. Format loosely follows
   `SKILL_PSTACK_ORCA=0` (set machine-wide) removes it. **Needs a reindex after install.**
 - **A plugin switched off in Claude also leaves the Codex, OMP and ZCode plugin caches.** `pstack@pstack-claude`
   kept returning through the Codex cache. This also drops it from semantic search under Codex,
-  where it is still enabled. `SKILL_PLUGIN_DISABLE_EVERYWHERE=0` restores the old rule.
+  where it is still enabled. `palate@palate` is exempt. `SKILL_PLUGIN_DISABLE_EVERYWHERE=0`
+  restores the old rule.
 
 - **Antigravity `PreInvocation` hints hook (`hooks/scripts/agy_preinvocation.py`).** Lightweight
   fail-open hook for new user turns (`invocationNum == 0`, locked dedup state under

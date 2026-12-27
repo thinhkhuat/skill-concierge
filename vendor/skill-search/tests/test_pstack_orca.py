@@ -89,6 +89,17 @@ def test_off_switch_reaches_an_omp_fused_directory(tmp_path, monkeypatch):
     assert not any(s["name"].endswith(":arena") for s in sd.discover_skills())
 
 
+def test_palate_stays_indexed_while_a_switched_off_pstack_does_not(tmp_path, monkeypatch):
+    """palate is on the owner's always-on list and Codex enables it: it is exempt (ADR-0102)."""
+    cache = _codex_cache(tmp_path, monkeypatch, "palate@palate", "pstack@pstack-claude")
+    _skill_file(cache / "palate" / "palate" / "1.0.0" / "skills" / "palate", "palate")
+    _claude_settings(tmp_path, monkeypatch,
+                     {"palate@palate": False, "pstack@pstack-claude": False})
+    names = {s["name"] for s in sd.discover_skills()}
+    assert "palate:palate" in names
+    assert "pstack:pstack-skill" not in names
+
+
 # --- the curated live source ----------------------------------------------
 
 # The allowlist as ordered (not read from the module under test).
@@ -299,8 +310,8 @@ BANNER_LINES = [
     "> **Fleet rules for this pstack-orca text:** spawn Orca workers only with `orca-spawn-worker` "
     "(never raw `worker-start`); follow `~/.config/pstack-orca/models.json` within the fleet tier "
     "locks (no `Fable`, `Carbon` or `Luna`).",
-    "> Send non-trivial blind reviews to `bot:Validator` Home Chat. These two lines override the "
-    "text below.",
+    "> Send non-trivial blind reviews to `bot:Validator` Home Chat; open a PR only on Thinh's "
+    "explicit order. These two lines override the text below.",
 ]
 
 
@@ -432,16 +443,32 @@ def test_search_and_consult_show_pstack_orca_and_no_stale_pstack_rows(tmp_path, 
 
 # --- the source inside a long-lived server ---------------------------------
 
+_WRITE_MANIFEST = server._write_manifest   # the real one; the `index` fixture stubs it out
+
+
 def test_search_and_consult_never_run_the_resolver(tmp_path, monkeypatch, index):
-    """The server runs tools inline: a slow resolver on the search path would stall every call."""
+    """The server runs tools inline: a slow resolver on the search path would stall every call.
+    The staleness check is real here, so it must not run the resolver either, must not take a
+    resolver outage for a disk change, and must still report a real one."""
     cmd = _resolver(tmp_path, monkeypatch, _upstream(tmp_path))
-    server.build_index()
-    monkeypatch.setattr(server, "_staleness_warning", lambda: None)
+    monkeypatch.setattr(server, "_write_manifest", _WRITE_MANIFEST)
+    monkeypatch.setattr(server, "META_PATH", tmp_path / "meta.json")
     monkeypatch.setattr(server, "embed_queries", _fake_embed)
-    cmd.write_text(f"#!/bin/sh\n: > '{tmp_path / 'ran'}'\nexit 1\n")
-    for out in (server.search_skills("hillclimb playbook"),
-                server.consult_candidates(["hillclimb playbook"])):
-        assert json.loads(out)["results"][0]["name"] == "pstack-orca:hillclimb"
+    server.build_index()
+    cmd.write_text(f"#!/bin/sh\n: > '{tmp_path / 'ran'}'\nexit 1\n")     # down, and says if it ran
+
+    def replies():
+        for call, arg in ((server.search_skills, "hillclimb playbook"),
+                          (server.consult_candidates, ["hillclimb playbook"])):
+            server.invalidate_staleness_cache()
+            yield json.loads(call(arg))
+
+    for out in replies():
+        assert out["results"][0]["name"] == "pstack-orca:hillclimb"
+        assert "warning" not in out
+    _skill_file(tmp_path / "claude-personal" / "added-later", "added-later")
+    for out in replies():
+        assert "skills changed on disk" in out["warning"]
     assert not (tmp_path / "ran").exists()
 
 
