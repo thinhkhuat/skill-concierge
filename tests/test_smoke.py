@@ -139,6 +139,22 @@ def test_cli_gets_a_scrubbed_environment(sandbox, monkeypatch):
     assert env["KEEP_ME"] == "yes"
 
 
+# ---- Cline's work folder: it refuses a headless run in a folder it does not trust ------------
+
+def test_cline_runs_inside_its_own_trusted_home(sandbox, monkeypatch):
+    home = sandbox / "cline-home"
+    home.mkdir()
+    monkeypatch.setenv("CLINE_DIR", str(home))
+    assert smoke._workdir("cline").parent == home.resolve()
+    assert smoke._workdir("claude").parent == sandbox.resolve()      # only Cline moves
+
+
+def test_cline_without_a_home_uses_the_temp_folder_and_creates_nothing(sandbox, monkeypatch):
+    monkeypatch.setenv("CLINE_DIR", str(sandbox / "absent"))
+    assert smoke._workdir("cline").parent == sandbox.resolve()
+    assert not (sandbox / "absent").exists()
+
+
 # ---- full output kept; ledger grace ----------------------------------------------------------
 
 def test_cli_output_is_kept_in_full(sandbox, monkeypatch):

@@ -62,7 +62,8 @@ venv or the owner from scratch — heavy bootstrap is handed off to `setup.sh`.
 
 Doctor is a precondition; [`scripts/smoke.py`](../scripts/smoke.py) is the proof that a harness works
 ([ADR-0090](../docs/adr/0090-live-smoke-is-the-release-proof.md)). It runs one real headless turn per harness, each in
-its own empty temp folder with its own `SKILL_CONCIERGE_LOG`, so nothing reaches the live ledger. A harness passes
+its own empty temp folder with its own `SKILL_CONCIERGE_LOG`, so nothing reaches the live ledger (Cline's folder
+sits under its own home, which Cline trusts). A harness passes
 only when that ledger holds an `offer` row whose band is `offer`, `jev_skip`, `getaway` or `intent_skip` with no outage fallback (retrieval ran; an early-exit band such as `negation` fails) and a `search` row (`search_skills` reached the model);
 a `turn` row alone proves less and does not count. A missing CLI is FAIL. ZCode has no command line and is UNPROVEN.
 A harness named in `--advisory` (default `$SMOKE_ADVISORY`) still reports its row but does not block the release. OpenCode runs on a fresh private `opencode serve` (`SMOKE_OPENCODE_PORT`, default

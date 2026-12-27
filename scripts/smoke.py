@@ -2,7 +2,7 @@
 """Live smoke: one real headless turn per harness through the installed concierge.
 
 Doctor proves files and config exist; this proves the concierge runs. Each harness answers one
-side-effect-free prompt in its own empty temp folder, with SKILL_CONCIERGE_LOG pointing at that
+side-effect-free prompt in its own empty temp folder (Cline's sits in its own home, which it trusts), with SKILL_CONCIERGE_LOG pointing at that
 folder, so every ledger row there came from that run and nothing reaches the live ledger, badges or
 auto-promotion. PASS needs both rows a working install writes:
 
@@ -139,8 +139,18 @@ SELF_HEAL_STAMPS = (".auto-reindex-stamp", ".auto-overrides-stamp-v2", ".auto-fl
 LEGACY_STAMPS = (".auto-overrides-stamp",)
 
 
+def _workdir_parent(harness: str) -> str | None:
+    """Where a harness's throwaway folder goes; None is the system temp folder. Cline refuses a
+    headless run in a folder it does not trust and it trusts its own home (CLINE_DIR, else
+    ~/.cline), so its folder goes there and nothing is added to its trust list."""
+    if harness != "cline":
+        return None
+    home = Path(os.environ.get("CLINE_DIR", "").strip() or Path.home() / ".cline")
+    return str(home) if home.is_dir() else None
+
+
 def _workdir(harness: str) -> Path:
-    work = Path(tempfile.mkdtemp(prefix=f"sc-smoke-{harness}-")).resolve()
+    work = Path(tempfile.mkdtemp(prefix=f"sc-smoke-{harness}-", dir=_workdir_parent(harness))).resolve()
     (work / "logs").mkdir()
     for stamp in SELF_HEAL_STAMPS + LEGACY_STAMPS:
         (work / "logs" / stamp).write_text(str(int(time.time())))

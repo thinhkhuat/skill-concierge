@@ -106,7 +106,7 @@ Then **restart Claude Code** and confirm the server is live:
 ```
 
 `doctor` proves files and config exist. To prove a harness runs the concierge, run
-`python3 scripts/smoke.py`: one real headless turn per harness, each in its own temp folder and ledger, passing
+`python3 scripts/smoke.py`: one real headless turn per harness, each in its own temp folder (Cline's under `~/.cline`, which it trusts) and ledger, passing
 only when the run wrote both an `offer` row whose band shows retrieval ran (`offer`, `jev_skip`, `getaway` or `intent_skip`, with no outage fallback) and a `search` row (`search_skills` reached the
 model). A missing CLI is a FAIL; ZCode has no command line and shows UNPROVEN
 ([ADR-0090](docs/adr/0090-live-smoke-is-the-release-proof.md)).
