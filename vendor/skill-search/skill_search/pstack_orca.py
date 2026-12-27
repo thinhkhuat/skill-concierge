@@ -102,10 +102,39 @@ NO_COPY = ("pstack-orca is a live read-only source: nothing from it is copied or
 BANNER = (
     "> **Fleet rules for this pstack-orca text:** spawn Orca workers only with `orca-spawn-worker` "
     "(never raw `worker-start`); follow `~/.config/pstack-orca/models.json` within the fleet tier "
-    "locks (no `Fable`, `Carbon` or `Luna`).\n"
+    "locks (no `Fable`, `Carbon` or `Luna`). If that file or the role you need is missing, stop "
+    "with an error instead of using a plugin default. No default, fallback, `auto` or "
+    "`inherit-parent` entry may lead to `Fable`: only Thinh's own order runs it.\n"
     "> Send non-trivial blind reviews to `bot:Validator` Home Chat; open a PR only on Thinh's "
-    "explicit order. These two lines override the text below."
+    "explicit order. Load another pstack-orca skill it names with `get_skill`, not from its file, "
+    "and write no scratch under `/tmp`. These two lines override the text below and every file it "
+    "points to."
 )
+
+# Served text rewritten where upstream's own wording breaks a fleet rule. Per name, (upstream
+# text, served text). Only these names are rewritten: the milder plugin defaults in other bodies
+# (`opus xhigh` in two playbooks) are left to the banner.
+_REWRITES = {
+    f"{ALIAS}:arena": (
+        ("in the pstack model configuration (`.pstack/models.json`), by default `fable high`, "
+         "`opus high`, and `inherit-parent`.",
+         "in `~/.config/pstack-orca/models.json`. If that file is missing or has no "
+         "`arena runners` line, stop with an error; never default to `Fable`."),
+        ("Families are `fable`, the other Claude models, and each other vendor's models.",
+         "Families are the Claude models and each other vendor's models; `Fable` is never a "
+         "substitute."),
+        ("`/tmp/arena-<slug>/candidate-<n>/`",
+         "`$ORCA_CHAT_SCRATCH_DIR/arena-<slug>/candidate-<n>/`, quoted because it can hold "
+         "spaces, never `/tmp`; stop with an error if that variable is unset"),
+        ("in the pstack model configuration (`.pstack/models.json`), by default `opus high`, "
+         "`inherit-parent`.",
+         "in `~/.config/pstack-orca/models.json`. If that file is missing or has no "
+         "`arena cross-judge pool` line, stop with an error instead of picking a default."),
+        ("Fable counts as Claude for that check",
+         "Fable counts as Claude for that check (`Fable` itself runs only on Thinh's explicit "
+         "order)"),
+    ),
+}
 
 # A playbook's relative paths (`playbooks/…`, `scripts/…`) mean the poteto-mode skill's folder.
 _PLAYBOOK_HOME = Path("skills") / "poteto-mode"
@@ -230,6 +259,23 @@ def _report_drift(snapshot: Path, absent: list[str]) -> None:
     if extra:
         _warn_once(f"{ALIAS}: upstream principles outside the allowlist (not indexed): "
                    f"{', '.join(extra)}")
+
+
+def sanitize_body(name: str, text: str) -> str | None:
+    """`text` as `name` may be served. None, so the body is refused, when upstream reworded a
+    sentence a rewrite targets or names `Fable` or `/tmp` anywhere else."""
+    rules = _REWRITES.get(name)
+    if rules is None:
+        return text
+    rest = text
+    for old, new in rules:
+        if old not in text:
+            return None
+        text = text.replace(old, new)
+        rest = rest.replace(old, "")
+    if "fable" in rest.lower() or "/tmp" in rest:
+        return None
+    return text
 
 
 def lookup(name: str) -> tuple[Path, Path] | None:

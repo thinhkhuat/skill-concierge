@@ -11,6 +11,15 @@ All notable changes to **skill-concierge**. Format loosely follows
   Cline's throwaway folder under Cline's own home (`CLINE_DIR`, else `~/.cline`), which Cline trusts
   by itself. The smoke adds no trust entry and does not set `CLINE_TRUST_WORKSPACE`.
 - `AGENTS.md` names the `palate@palate` exemption from the Claude plugin off-switch.
+- **`get_skill` no longer serves a `Fable` default or a `/tmp` path from `pstack-orca`.** In
+  `pstack-orca:arena` the runner and cross-judge defaults give way to an instruction to read
+  `~/.config/pstack-orca/models.json` and stop with an error if it or the role is missing, `Fable`
+  is removed as a fallback family, and candidates go under `$ORCA_CHAT_SCRATCH_DIR`. If upstream
+  rewords a rewritten sentence, or names `Fable` or `/tmp` elsewhere in that file, `get_skill`
+  refuses the body until the rewrites are updated. The fleet banner on every `pstack-orca` body now
+  also says: no default may lead to `Fable`, a missing config or role stops with an error, sibling
+  skills are loaded with `get_skill`, and nothing is written under `/tmp`. The other 50 bodies are
+  otherwise as upstream wrote them, and nothing upstream is edited.
 
 ## [0.79.0] - 2026-12-28
 
