@@ -805,3 +805,7 @@ plugin-level customization layer and these engine patches.
   - `skills_discovery.py`: `_catalog_skills()` and `visible_scopes()` include it; `materialize_catalog_skill()` refuses it; `_plugin_paths()` drops Claude-disabled plugins from every cache (`_cache_plugin_key`, `_without_claude_disabled`, `SKILL_PLUGIN_DISABLE_EVERYWHERE`), except `CLAUDE_OFF_SWITCH_EXEMPT`.
   - `server.py`: `get_skill` serves it from the live file under the banner; `build_index` never prunes it on a pass that yielded nothing; `_engine_build()` hashes `pstack_orca.py` too; `_disk_signature()` leaves the source out (`pstack_orca.left_out()`), so no search runs the resolver.
   Covered by `tests/test_pstack_orca.py`. Not upstream: re-apply on re-vendor.
+- **No `Fable` default and no `/tmp` from `pstack-orca` (2026-12-28):**
+  - `pstack_orca.py`: the banner adds the stop-on-missing-config rule; `_REWRITES` and `sanitize_body()` rewrite `pstack-orca:arena` as served and refuse it when a rewrite target is gone or a `Fable` or `/tmp` mention sits outside them.
+  - `server.py`: `_pstack_text()` serves through `sanitize_body()`; `_text_with_folder()` takes the text to wrap.
+  Covered by `tests/test_pstack_orca.py`. Not upstream: re-apply on re-vendor.

@@ -1768,11 +1768,11 @@ _FRONTMATTER_BLOCK = re.compile(r"---\r?\n.*?\r?\n---[ \t]*\r?\n", re.DOTALL)
 
 
 def _text_with_folder(path: str, materialized_note: str | None = None,
-                      folder: Path | None = None) -> str:
+                      folder: Path | None = None, text: str | None = None) -> str:
     """The SKILL.md text with one line, after its frontmatter, naming the skill's folder:
     a caller that reads the body instead of invoking the skill has no other way to resolve
-    the files bundled beside it."""
-    text = Path(path).read_text(encoding="utf-8")
+    the files bundled beside it. `text` stands in for the file's own content."""
+    text = Path(path).read_text(encoding="utf-8") if text is None else text
     note = (f"> Skill folder: `{folder or Path(path).parent}`. Relative paths in this skill (`scripts/…`, "
             "`references/…`), `${CLAUDE_SKILL_DIR}` and `$SKILL_DIR` mean this folder.\n")
     if materialized_note:
@@ -1797,9 +1797,14 @@ def _pstack_text(name: str, materialize: bool) -> str:
         return json.dumps({"error": f"skill '{name}' is not in the curated pstack-orca set, or "
                                     "the pstack-orca source is unavailable"})
     file, folder = found
+    body = pstack_orca.sanitize_body(name, file.read_text(encoding="utf-8"))
+    if body is None:
+        return json.dumps({"error": f"skill '{name}' is not served: its upstream text changed, "
+                                    "so the fleet rewrites (no `Fable` default, no `/tmp`) no "
+                                    "longer cover it; update _REWRITES in pstack_orca.py"})
     note = "no: a live read-only source is never copied or linked" if materialize else None
-    return (f"{pstack_orca.BANNER}\n\n"
-            f"{_text_with_folder(str(file), materialized_note=note, folder=folder)}")
+    served = _text_with_folder(str(file), materialized_note=note, folder=folder, text=body)
+    return f"{pstack_orca.BANNER}\n\n{served}"
 
 
 def _blocked_error(name: str) -> str:
