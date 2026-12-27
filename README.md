@@ -393,6 +393,12 @@ the one-day ADR-0045 every-scope default was reverted by
 [ADR-0047](docs/adr/0047-revert-tier-parity-restore-annex.md)) — catalogs are covered by the
 auto-flywheel's per-alias loop and by explicit `--catalog <alias>` runs.
 
+One external catalogue is built in: **`pstack-orca`**
+([ADR-0102](docs/adr/0102-live-pstack-orca-source-and-claude-disable-everywhere.md)). On a machine with the
+`pstack-orca` Orca plugin and `~/.local/bin/pstack-orca-root`, an allowlist of its principles, playbooks and
+workflows is indexed as `pstack-orca:<name>`, read in place (never copied), and served by `get_skill` under a
+two-line fleet banner. Without the resolver the source is empty. `SKILL_PSTACK_ORCA=0` removes it.
+
 Externals are **first-class in the per-turn offer**, not just explicit search
 ([ADR-0032](docs/adr/0032-external-catalogs-first-class-annex.md)): an **additive annex** that
 never displaces an installed row. A separate query appends externals clearing

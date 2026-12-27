@@ -1,0 +1,430 @@
+"""The curated live pstack-orca source, and Claude's plugin off-switch reaching every harness's
+plugin cache (ADR-0102). Everything runs on fixtures: a fake resolver script stands in for
+`~/.local/bin/pstack-orca-root`, so no test reads the operator's Orca plugins."""
+
+import hashlib
+import json
+import os
+import shutil
+from pathlib import Path
+
+import pytest
+
+from skill_search import pstack_orca, server
+from skill_search import skills_discovery as sd
+
+
+def _fake_embed(texts):
+    """Bag-of-words hashed into the suite's 384 dimensions: shared words mean closer vectors."""
+    out = []
+    for text in texts:
+        v = [0.0] * 384
+        for word in "".join(c if c.isalnum() else " " for c in text.lower()).split():
+            v[int(hashlib.md5(word.encode()).hexdigest(), 16) % 384] += 1.0
+        v[0] += 0.001
+        out.append(v)
+    return out
+
+
+def _skill_file(folder: Path, name: str, desc: str = "d") -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    f = folder / "SKILL.md"
+    f.write_text(f"---\nname: {name}\ndescription: {desc}\n---\n\n# {name}\n\nbody of {name}\n")
+    return f
+
+
+def _codex_cache(tmp_path, monkeypatch, *plugins):
+    """A Codex plugin cache holding one skill per `plugin@marketplace` named."""
+    cache = tmp_path / "codex-home" / "plugins" / "cache"
+    for key in plugins:
+        plug, mkt = key.split("@")
+        _skill_file(cache / mkt / plug / "1.0.0" / "skills" / f"{plug}-skill", f"{plug}-skill")
+    monkeypatch.setattr(sd, "CODEX_PLUGIN_GLOB", str(cache / "**" / "skills" / "*" / "SKILL.md"))
+    return cache
+
+
+def _claude_settings(tmp_path, monkeypatch, enabled: dict):
+    f = tmp_path / "claude-settings" / "settings.json"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps({"enabledPlugins": enabled}))
+    monkeypatch.setattr(sd, "CLAUDE_SETTINGS_JSON", f)
+
+
+# --- the Claude off-switch reaches every plugin cache ----------------------
+
+def test_plugin_switched_off_in_claude_is_left_out_of_a_codex_cache(tmp_path, monkeypatch):
+    _codex_cache(tmp_path, monkeypatch, "pstack@pstack-claude", "kept@mkt")
+    _claude_settings(tmp_path, monkeypatch,
+                     {"pstack@pstack-claude": False, "kept@mkt": True})
+    names = {s["name"] for s in sd.discover_skills()}
+    assert "pstack:pstack-skill" not in names
+    assert "kept:kept-skill" in names
+
+
+def test_a_project_layer_that_re_enables_the_plugin_keeps_it(tmp_path, monkeypatch):
+    _codex_cache(tmp_path, monkeypatch, "pstack@pstack-claude")
+    _claude_settings(tmp_path, monkeypatch, {"pstack@pstack-claude": False})
+    proj = tmp_path / "proj"
+    (proj / ".claude").mkdir(parents=True)
+    (proj / ".claude" / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"pstack@pstack-claude": True}}))
+    registry = tmp_path / "claude.json"
+    registry.write_text(json.dumps({"projects": {str(proj): {}}}))
+    monkeypatch.setattr(sd, "CLAUDE_PROJECTS_FILE", registry)
+    assert "pstack:pstack-skill" in {s["name"] for s in sd.discover_skills()}
+
+
+def test_off_switch_flag_zero_restores_the_whole_codex_cache(tmp_path, monkeypatch):
+    _codex_cache(tmp_path, monkeypatch, "pstack@pstack-claude")
+    _claude_settings(tmp_path, monkeypatch, {"pstack@pstack-claude": False})
+    monkeypatch.setattr(sd, "SKILL_PLUGIN_DISABLE_EVERYWHERE", False)
+    assert "pstack:pstack-skill" in {s["name"] for s in sd.discover_skills()}
+
+
+def test_off_switch_reaches_an_omp_fused_directory(tmp_path, monkeypatch):
+    cache = tmp_path / "omp-home" / ".omp" / "plugins" / "cache" / "plugins"
+    _skill_file(cache / "pstack-claude___pstack___1.0.0" / "skills" / "arena", "arena")
+    monkeypatch.setattr(sd, "OMP_PLUGIN_GLOB", str(cache / "**" / "skills" / "*" / "SKILL.md"))
+    _claude_settings(tmp_path, monkeypatch, {"pstack@pstack-claude": False})
+    assert not any(s["name"].endswith(":arena") for s in sd.discover_skills())
+
+
+# --- the curated live source ----------------------------------------------
+
+# The allowlist as ordered (not read from the module under test).
+ORDERED_PRINCIPLES = [f"principle-{n}" for n in (
+    "attack-the-premise", "boundary-discipline", "build-the-lever",
+    "encode-lessons-in-structure", "exhaust-the-design-space", "experience-first",
+    "explain-the-number", "fix-root-causes", "foundational-thinking", "guard-the-context-window",
+    "laziness-protocol", "make-operations-idempotent",
+    "migrate-callers-then-delete-legacy-apis", "minimize-reader-load", "model-the-domain",
+    "never-block-on-the-human", "outcome-oriented-execution", "prove-it-works",
+    "redesign-from-first-principles", "separate-before-serializing-shared-state",
+    "sequence-verifiable-units", "subtract-before-you-add",
+    "test-behavior-not-implementation", "type-system-discipline")]
+ORDERED_PLAYBOOKS = ["hillclimb", "eval", "perf-issue", "runtime-forensics", "trace-forensics",
+                     "refactoring", "visual-parity", "prototype", "investigation",
+                     "multi-phase-plan"]
+ORDERED_WORKFLOWS = ["arena", "interrogate", "blast-radius", "statechart",
+                     "create-formal-verification-skill", "create-verification-skill",
+                     "benchmark-checklist", "correct", "how", "why", "teach", "reframe",
+                     "sharpen", "in-your-own-words", "unslop", "no-comments", "figure-it-out"]
+ORDERED = {f"pstack-orca:{n}" for n in ORDERED_PRINCIPLES + ORDERED_PLAYBOOKS + ORDERED_WORKFLOWS}
+
+# Present upstream, never to be indexed.
+DENIED_SKILLS = ["setup-pstack", "benny-orca-dispatch", "benny-setup", "samwise-garden",
+                 "loom-inbox-ui", "engineering-lead-chase", "design-orca-bot", "make-bot-ui",
+                 "publish-plugin", "wrap-api-as-plugin", "poteto-mode", "principle-brand-new"]
+DENIED_PLAYBOOKS = ["babysit", "worktree-cleanup", "pause-safely", "session-pickup",
+                    "authoring-a-skill", "autopilot-full", "autopilot-stack", "shipping",
+                    "opening-a-pr", "autonomous-run", "bug-fix", "feature"]
+
+
+def _upstream(tmp_path) -> Path:
+    """A fake pstack-orca snapshot under a hash-like directory name."""
+    root = tmp_path / "plugins" / "posaune0423.pstack-orca" / "0badc0ffee"
+    for n in ORDERED_PRINCIPLES + ORDERED_WORKFLOWS + DENIED_SKILLS:
+        _skill_file(root / "skills" / n, n, desc=f"Apply when you need {n}.")
+    playbooks = root / "skills" / "poteto-mode" / "playbooks"
+    playbooks.mkdir(parents=True, exist_ok=True)
+    for n in ORDERED_PLAYBOOKS + DENIED_PLAYBOOKS:
+        (playbooks / f"{n}.md").write_text(
+            f"### {n.title()}\n\n**You own the {n} story.** Measure it, then act.\n\n"
+            f"1. First step of {n}.\n")
+    (root / "skills" / "poteto-mode" / "worker.md").write_text("worker rules\n")
+    return root
+
+
+def _resolver(tmp_path, monkeypatch, root=None, script=None) -> Path:
+    """Point the source at a fake resolver that prints `root` (or runs `script`)."""
+    cmd = tmp_path / "bin" / "pstack-orca-root"
+    cmd.parent.mkdir(parents=True, exist_ok=True)
+    cmd.write_text("#!/bin/sh\n" + (script or f"printf '%s\\n' '{root}'\n"))
+    cmd.chmod(0o755)
+    monkeypatch.setattr(pstack_orca, "ENABLED", True)
+    monkeypatch.setattr(pstack_orca, "ROOT_CMD", str(cmd))
+    return cmd
+
+
+def _pstack(skills):
+    return {s["name"]: s for s in skills if s["name"].startswith("pstack-orca:")}
+
+
+def test_the_source_yields_exactly_the_allowlist(tmp_path, monkeypatch):
+    _resolver(tmp_path, monkeypatch, _upstream(tmp_path))
+    found = _pstack(sd.discover_skills())
+    assert set(found) == ORDERED
+    assert {s["scope"] for s in found.values()} == {"catalog:pstack-orca"}
+
+
+def test_a_playbook_gets_a_description_from_its_own_opening(tmp_path, monkeypatch):
+    _resolver(tmp_path, monkeypatch, _upstream(tmp_path))
+    playbook = _pstack(sd.discover_skills())["pstack-orca:hillclimb"]
+    assert playbook["description"] == "Hillclimb playbook. You own the hillclimb story. Measure it, then act."
+    assert "First step of hillclimb." in playbook["body"]
+
+
+def test_files_are_read_from_the_root_the_resolver_names_now(tmp_path, monkeypatch):
+    root = _upstream(tmp_path)
+    cmd = _resolver(tmp_path, monkeypatch, root)
+    moved = root.with_name("f00df00d")
+    root.rename(moved)
+    cmd.write_text(f"#!/bin/sh\nprintf '%s\\n' '{moved}'\n")
+    found = _pstack(sd.discover_skills())
+    assert set(found) == ORDERED
+    assert all(s["path"].startswith(str(moved)) for s in found.values())
+
+
+def test_an_upstream_principle_outside_the_allowlist_is_reported(tmp_path, monkeypatch, caplog):
+    _resolver(tmp_path, monkeypatch, _upstream(tmp_path))
+    with caplog.at_level("WARNING", logger="skill_search"):
+        sd.discover_skills()
+    assert "principle-brand-new" in caplog.text
+
+
+def test_a_configured_catalogue_with_the_same_alias_wins(tmp_path, monkeypatch):
+    _resolver(tmp_path, monkeypatch, _upstream(tmp_path))
+    mine = tmp_path / "mine"
+    _skill_file(mine / "own-skill", "own-skill")
+    cfg = tmp_path / "catalog-roots.json"
+    cfg.write_text(json.dumps({"pstack-orca": {"path": str(mine)}}))
+    monkeypatch.setattr(sd, "CATALOG_ROOTS_PATH", cfg)
+    assert set(_pstack(sd.discover_skills())) == {"pstack-orca:own-skill"}
+
+
+# --- a resolver that is missing or broken ----------------------------------
+
+@pytest.mark.parametrize("script", [
+    "echo 'ERROR: pointer missing' >&2; exit 1\n",
+    "printf '%s\\n' /nonexistent/pstack/root\n",
+    "exit 0\n",
+], ids=["non-zero", "folder-that-is-not-there", "prints-nothing"])
+def test_a_failing_resolver_yields_no_source_and_one_note(tmp_path, monkeypatch, caplog, script):
+    _resolver(tmp_path, monkeypatch, script=script)
+    _skill_file(tmp_path / "claude-personal" / "mine", "mine")
+    with caplog.at_level("WARNING", logger="skill_search"):
+        first, second = sd.discover_skills(), sd.discover_skills()
+    assert [s["name"] for s in first] == [s["name"] for s in second] == ["mine"]
+    assert caplog.text.count("pstack-orca source skipped") == 1
+
+
+def test_a_missing_resolver_is_noted_and_skipped(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(pstack_orca, "ENABLED", True)     # ROOT_CMD: the conftest's absent file
+    with caplog.at_level("WARNING", logger="skill_search"):
+        assert _pstack(sd.discover_skills()) == {}
+    assert "no resolver at" in caplog.text
+
+
+def test_a_hanging_resolver_is_cut_off(tmp_path, monkeypatch, caplog):
+    _resolver(tmp_path, monkeypatch, script="exec sleep 30\n")
+    monkeypatch.setattr(pstack_orca, "ROOT_TIMEOUT_S", 0.2)
+    with caplog.at_level("WARNING", logger="skill_search"):
+        assert _pstack(sd.discover_skills()) == {}
+    assert "TimeoutExpired" in caplog.text
+
+
+@pytest.fixture
+def index(monkeypatch, tmp_path):
+    """build_index() into a scratch collection on the suite's ephemeral owner, with a
+    deterministic fake embedder. Yields a reader of the stored skill names."""
+    monkeypatch.setattr(server, "COLLECTION", f"pstack_orca_test_{os.getpid()}_{tmp_path.name}")
+    monkeypatch.setattr(server, "PROJECT_VOLUMES_PATH", tmp_path / "project-volumes.json")
+    monkeypatch.setattr(server, "embed_batch", _fake_embed)
+    monkeypatch.setattr(server, "_write_next_skills_sidecar", lambda s: None)
+    monkeypatch.setattr(server, "_write_manifest", lambda n: None)
+    cfg = tmp_path / "catalog-roots.json"       # a readable config naming no catalogue
+    cfg.write_text("{}")
+    monkeypatch.setattr(sd, "CATALOG_ROOTS_PATH", cfg)
+
+    def names():
+        points, offset = [], None
+        while True:
+            page, offset = server._qdrant.scroll(server.COLLECTION, limit=256, offset=offset)
+            points += [p["payload"] for p in page]
+            if offset is None:
+                return {p["name"] for p in points}
+
+    yield names
+    server._qdrant.delete_collection(server.COLLECTION)
+
+
+def test_a_resolver_outage_does_not_prune_the_indexed_rows(tmp_path, monkeypatch, index):
+    cmd = _resolver(tmp_path, monkeypatch, _upstream(tmp_path))
+    server.build_index()
+    assert ORDERED <= index()
+    cmd.write_text("#!/bin/sh\nexit 1\n")
+    server.build_index()
+    assert ORDERED <= index()
+
+
+def test_a_resolver_that_recovers_between_two_reads_does_not_prune(tmp_path, monkeypatch, index):
+    cmd = _resolver(tmp_path, monkeypatch, _upstream(tmp_path))
+    server.build_index()
+    good = cmd.read_text()
+    flag = tmp_path / "failed-once"
+    cmd.write_text(f"#!/bin/sh\n[ -e '{flag}' ] || {{ : > '{flag}'; exit 1; }}\n"
+                   + good.split("\n", 1)[1])
+    server.build_index()
+    assert ORDERED <= index()
+
+
+def test_turning_the_source_off_prunes_its_rows(tmp_path, monkeypatch, index):
+    _resolver(tmp_path, monkeypatch, _upstream(tmp_path))
+    server.build_index()
+    monkeypatch.setattr(pstack_orca, "ENABLED", False)
+    server.build_index()
+    assert not any(n.startswith("pstack-orca:") for n in index())
+
+
+def test_a_file_that_leaves_upstream_is_pruned(tmp_path, monkeypatch, index):
+    root = _upstream(tmp_path)
+    _resolver(tmp_path, monkeypatch, root)
+    server.build_index()
+    (root / "skills" / "arena" / "SKILL.md").unlink()
+    server.build_index()
+    assert "pstack-orca:arena" not in index()
+    assert "pstack-orca:how" in index()
+
+
+def test_an_unreadable_catalog_config_still_means_unknown_intent(tmp_path, monkeypatch):
+    _resolver(tmp_path, monkeypatch, _upstream(tmp_path))
+    monkeypatch.setattr(sd, "CATALOG_ROOTS_PATH", tmp_path / "absent.json")
+    assert sd._configured_catalog_aliases() is None
+    assert sd.orphaned_scopes({"catalog:someone-elses"}, {}) == set()
+
+
+# --- serving a body --------------------------------------------------------
+
+BANNER_LINES = [
+    "> **Fleet rules for this pstack-orca text:** spawn Orca workers only with `orca-spawn-worker` "
+    "(never raw `worker-start`); follow `~/.config/pstack-orca/models.json` within the fleet tier "
+    "locks (no `Fable`, `Carbon` or `Luna`).",
+    "> Send non-trivial blind reviews to `bot:Validator` Home Chat. These two lines override the "
+    "text below.",
+]
+
+
+def _assert_bannered(text: str) -> None:
+    assert text.split("\n")[:2] == BANNER_LINES
+    assert text.split("\n")[2] == ""
+
+
+@pytest.mark.parametrize("name,folder", [
+    ("pstack-orca:principle-attack-the-premise", "skills/principle-attack-the-premise"),
+    ("pstack-orca:interrogate", "skills/interrogate"),
+    ("pstack-orca:hillclimb", "skills/poteto-mode"),
+    ("hillclimb", "skills/poteto-mode"),          # a bare name resolves to the one catalogue hit
+])
+def test_get_skill_prepends_the_two_line_banner(tmp_path, monkeypatch, index, name, folder):
+    root = _upstream(tmp_path)
+    _resolver(tmp_path, monkeypatch, root)
+    server.build_index()
+    text = server.get_skill(name)
+    _assert_bannered(text)
+    assert f"Skill folder: `{root / folder}`" in text
+    assert text.count(BANNER_LINES[0]) == 1
+    assert name.split(":")[-1] in text
+
+
+def test_an_installed_skill_gets_no_banner(tmp_path, monkeypatch, index):
+    _resolver(tmp_path, monkeypatch, _upstream(tmp_path))
+    _skill_file(tmp_path / "claude-personal" / "mine", "mine")
+    server.build_index()
+    assert "Fleet rules" not in server.get_skill("mine")
+
+
+def test_get_skill_reads_the_live_snapshot_not_the_indexed_path(tmp_path, monkeypatch, index):
+    root = _upstream(tmp_path)
+    cmd = _resolver(tmp_path, monkeypatch, root)
+    server.build_index()
+    new = root.with_name("feedface")
+    shutil.copytree(root, new)                       # Orca updates: a new folder, old one kept
+    _skill_file(new / "skills" / "arena", "arena", desc="updated upstream")
+    cmd.write_text(f"#!/bin/sh\nprintf '%s\\n' '{new}'\n")
+    text = server.get_skill("pstack-orca:arena")
+    assert "description: updated upstream" in text
+    assert str(new / "skills" / "arena") in text
+
+
+def test_get_skill_serves_nothing_stale_when_the_resolver_is_down(tmp_path, monkeypatch, index):
+    cmd = _resolver(tmp_path, monkeypatch, _upstream(tmp_path))
+    server.build_index()
+    cmd.write_text("#!/bin/sh\nexit 1\n")
+    assert "error" in json.loads(server.get_skill("pstack-orca:arena"))
+
+
+def test_get_skill_refuses_what_the_allowlist_leaves_out(tmp_path, monkeypatch, index):
+    _resolver(tmp_path, monkeypatch, _upstream(tmp_path))
+    server.build_index()
+    assert "error" in json.loads(server.get_skill("pstack-orca:babysit"))
+    assert "error" in json.loads(server.get_skill("pstack-orca:setup-pstack"))
+
+
+def test_a_blocklisted_pstack_skill_stays_refused(tmp_path, monkeypatch, index):
+    _resolver(tmp_path, monkeypatch, _upstream(tmp_path))
+    blocked = tmp_path / "blocklist.json"
+    blocked.write_text(json.dumps({"blocked": ["pstack-orca:arena"]}))
+    monkeypatch.setattr(server, "_BLOCKLIST_PATH", blocked)
+    assert "blocklist" in json.loads(server.get_skill("pstack-orca:arena"))["error"]
+
+
+def test_nothing_is_ever_copied_or_linked_out_of_the_snapshot(tmp_path, monkeypatch, index):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))           # ~/.claude/…, ~/.agents/… would land here
+    _resolver(tmp_path, monkeypatch, _upstream(tmp_path))
+    server.build_index()
+    for name in ("pstack-orca:arena", "pstack-orca:hillclimb", "arena"):
+        for mode in ("symlink", "copy"):
+            out = json.loads(server.materialize_skill(name, mode=mode))
+            assert out["status"] == "error" and "get_skill" in out["error"]
+        text = server.get_skill(name, materialize=True, target_dir=str(tmp_path / "target"))
+        _assert_bannered(text)
+        assert "Materialized: no" in text
+    assert list(home.rglob("*")) == []
+    assert not (tmp_path / "target").exists()
+    assert not (tmp_path / "claude-personal").exists()
+    assert not (tmp_path / "skills-ondemand").exists()
+
+
+def test_a_bare_name_another_catalogue_answers_stays_unambiguous(tmp_path, monkeypatch, index):
+    """`teach` and `prototype` also exist in on-demand catalogues; the built-in source must not
+    turn a bare name that worked before into an ambiguity error."""
+    _resolver(tmp_path, monkeypatch, _upstream(tmp_path))
+    mine = tmp_path / "mine"
+    _skill_file(mine / "teach", "teach", desc="the other teach")
+    (tmp_path / "catalog-roots.json").write_text(json.dumps({"mine": {"path": str(mine)}}))
+    server.build_index()
+    text = server.get_skill("teach")
+    assert "the other teach" in text and "Fleet rules" not in text
+    assert "error" in json.loads(server.get_skill("playbooks"))
+    out = json.loads(server.materialize_skill("teach", target_dir=str(tmp_path / "target")))
+    assert out["status"] == "materialized" and out["name"] == "mine:teach"
+
+
+# --- what a bot sees -------------------------------------------------------
+
+def test_search_and_consult_show_pstack_orca_and_no_stale_pstack_rows(tmp_path, monkeypatch, index):
+    """The deployment story: an index already holds `pstack:*` rows from a Codex cache; the next
+    reindex, with Claude's switch read, prunes them and offers the live source instead."""
+    _resolver(tmp_path, monkeypatch, _upstream(tmp_path))
+    _codex_cache(tmp_path, monkeypatch, "pstack@pstack-claude")
+    monkeypatch.setattr(server, "_staleness_warning", lambda: None)
+    monkeypatch.setattr(server, "embed_queries", _fake_embed)
+    monkeypatch.setattr(sd, "SKILL_PLUGIN_DISABLE_EVERYWHERE", False)
+    _claude_settings(tmp_path, monkeypatch, {"pstack@pstack-claude": False})
+    server.build_index()
+    assert "pstack:pstack-skill" in index()                  # the stale state
+    monkeypatch.setattr(sd, "SKILL_PLUGIN_DISABLE_EVERYWHERE", True)
+    server.build_index()
+    assert "pstack:pstack-skill" not in index()
+
+    for query, want in (("principle attack the premise", "pstack-orca:principle-attack-the-premise"),
+                        ("hillclimb playbook", "pstack-orca:hillclimb")):
+        for rows in (json.loads(server.search_skills(query))["results"],
+                     json.loads(server.consult_candidates([query]))["results"]):
+            names = [r["name"] for r in rows]
+            assert names[0] == want
+            assert not [n for n in names if n.startswith("pstack:")]
+            assert rows[0]["external"] == "pstack-orca"
+            assert 'get_skill("' + want + '")' in rows[0].get("note", "")

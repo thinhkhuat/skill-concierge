@@ -128,6 +128,9 @@ os.environ.setdefault("SKILL_TRIGGERS", os.path.join(_TMP, "no-triggers.json"))
 # the operator's real ~/.claude/skill-concierge/findability.json. A test that wants to
 # exercise the hook's own logic monkeypatches SKILL_FINDABILITY/subprocess.Popen itself.
 os.environ.setdefault("SKILL_FINDABILITY", "0")
+# ADR-0102: the pstack-orca source asks `~/.local/bin/pstack-orca-root` for the operator's live Orca
+# snapshot. Forced off so no test indexes it; the source's own tests turn it on with a fake resolver.
+os.environ["SKILL_PSTACK_ORCA"] = "0"
 
 # Imported ONLY AFTER the env pinning above: skills_discovery reads several
 # seams (SKILL_CONCIERGE_CATALOG_ROOTS included) at MODULE IMPORT time, so an
@@ -135,7 +138,7 @@ os.environ.setdefault("SKILL_FINDABILITY", "0")
 # config — exactly the leak this file exists to prevent.
 import pytest
 
-from skill_search import skills_discovery
+from skill_search import pstack_orca, skills_discovery
 
 
 @pytest.fixture
@@ -221,6 +224,9 @@ def _isolate_harness_roots(tmp_path, monkeypatch):
     # SKILL_DIRS alone left both reading the live machine: with Hermes plugins installed,
     # 14 discovery/indexing tests indexed the operator's real plugin skills (2026-12-08
     # baseline: 14 failed). Guarded by test_discovery_globs_nothing_outside_the_tmp_root.
+    monkeypatch.setattr(pstack_orca, "ENABLED", False)
+    monkeypatch.setattr(pstack_orca, "ROOT_CMD", str(tmp_path / "no-pstack-orca-root"))
+    monkeypatch.setattr(pstack_orca, "_reported", set())
     hermes_home = tmp_path / "hermes-home"
     monkeypatch.setattr(skills_discovery, "_HERMES_HOME", hermes_home)
     monkeypatch.setattr(skills_discovery, "HERMES_PERSONAL_ROOT", hermes_home / "skills")

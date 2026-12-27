@@ -27,6 +27,8 @@ import statistics
 import textwrap
 from pathlib import Path
 
+from skill_search import pstack_orca
+
 log = logging.getLogger("skill_search")
 
 # Directories Claude Code loads skills from, in precedence order
@@ -254,6 +256,11 @@ CLAUDE_SETTINGS_JSON = Path(os.environ.get(
     Path.home() / ".claude" / "settings.json"))
 # Escape hatch: `=0` restores the pre-filter behaviour (index the whole cache).
 SKILL_PLUGIN_FILTER = os.environ.get("SKILL_PLUGIN_FILTER", "1") != "0"
+# ADR-0102: a plugin Claude's settings switch off is left out of EVERY harness's plugin cache, not
+# only Claude's. The Codex, OMP and ZCode caches are globbed without their own enablement manifest,
+# so a plugin the user turned off kept coming back through another harness's copy (live case:
+# `pstack@pstack-claude`, 70 rows from the Codex cache). `=0` restores the Claude-only rule.
+SKILL_PLUGIN_DISABLE_EVERYWHERE = os.environ.get("SKILL_PLUGIN_DISABLE_EVERYWHERE", "1") != "0"
 
 # Layered enablement (ADR-0052): Claude Code layers `enabledPlugins` across the USER
 # settings file AND every project's .claude/settings.json / settings.local.json
@@ -420,7 +427,12 @@ def materialize_catalog_skill(
     if mode not in ("symlink", "copy"):
         return {"status": "error", "error": f"invalid mode {mode!r} (want symlink or copy)"}
     resolved = resolve_catalog_skill(name)
+    raw = str(name or "").strip().lstrip("/")
     if resolved.get("status") != "ok":
+        # ADR-0102: the built-in source is served live, never linked or copied anywhere.
+        alias, _, bare = raw.rpartition(":")
+        if alias in ("", pstack_orca.ALIAS) and bare in pstack_orca.NAMES:
+            return {"status": "error", "error": pstack_orca.NO_COPY}
         return {"status": "error", **resolved}
     targets, err = _materialization_targets(target_dir=target_dir, bot=bot, bots_root=bots_root)
     if err:
@@ -532,6 +544,9 @@ def _catalog_skills() -> list[dict]:
             skill["name"] = f"{alias}:{skill['name']}"
             skill["scope"] = f"catalog:{alias}"
             out.append(skill)
+    # ADR-0102: the built-in pstack-orca source. A configured catalogue of the same alias wins.
+    if pstack_orca.ALIAS not in catalog_roots():
+        out += pstack_orca.skills(parse_skill)
     return out
 
 
@@ -1153,6 +1168,31 @@ def _claude_plugin_skill_paths(entries: dict[str, str]) -> list[Path]:
     return out
 
 
+def _cache_plugin_key(path) -> str | None:
+    """`<plugin>@<marketplace>` for a SKILL.md in a harness plugin cache, else None.
+
+    Claude, Codex and ZCode lay it out as .../plugins/cache/<marketplace>/<plugin>/...; OMP fuses
+    the three into .../plugins/cache/plugins/<marketplace>___<plugin>___<version>/..."""
+    parts = Path(path).parts
+    for i in range(len(parts) - 3):
+        if parts[i] == "plugins" and parts[i + 1] == "cache":
+            head, tail = parts[i + 2], parts[i + 3]
+            if head == "plugins" and "___" in tail:
+                market, plugin = tail.split("___")[:2]
+            else:
+                market, plugin = head, tail
+            return f"{plugin}@{market}"
+    return None
+
+
+def _without_claude_disabled(paths: list[Path]) -> list[Path]:
+    """`paths` minus every plugin-cache file whose plugin Claude's settings switch off."""
+    if not (SKILL_PLUGIN_FILTER and SKILL_PLUGIN_DISABLE_EVERYWHERE):
+        return paths
+    off = _layered_plugin_exclusions()
+    return [p for p in paths if _cache_plugin_key(p) not in off] if off else paths
+
+
 def _plugin_paths() -> list[Path]:
     """Cache SKILL.md paths from the harness plugin caches (ADR-0033/0038/0042/0052).
 
@@ -1187,12 +1227,12 @@ def _plugin_paths() -> list[Path]:
         # Positive-empty ({}) is respected: the readable layers just said every
         # plugin is off, and a whole-cache fallback here would resurrect exactly
         # what the exclusion rule removed.
-        return _claude_plugin_skill_paths(entries) + codex_hits + omp_hits + zcode_hits + hermes_hits
-
-    log.warning("plugin manifests unreadable — indexing the whole cache "
-                "(stale versions and disabled plugins included)")
-    claude_hits = [Path(p) for p in _glob_both_depths(PLUGIN_GLOB)]
-    return claude_hits + codex_hits + omp_hits + zcode_hits + hermes_hits
+        claude_hits = _claude_plugin_skill_paths(entries)
+    else:
+        log.warning("plugin manifests unreadable — indexing the whole cache "
+                    "(stale versions and disabled plugins included)")
+        claude_hits = [Path(p) for p in _glob_both_depths(PLUGIN_GLOB)]
+    return _without_claude_disabled(claude_hits + codex_hits + omp_hits + zcode_hits) + hermes_hits
 
 
 def hermes_enabled_plugins():
@@ -1474,6 +1514,8 @@ def visible_scopes() -> set[str]:
             pass
     if SYNCED_ROOTS:
         scopes.add("claude-synced")
+    if pstack_orca.root() is not None:          # ADR-0102: absent like a missing catalogue folder
+        scopes.add(pstack_orca.SCOPE)
     return scopes | {f"catalog:{a}" for a in catalog_roots()}
 
 
@@ -1484,9 +1526,10 @@ def _configured_catalog_aliases() -> set[str] | None:
     An absent file switches catalogs off for discovery and search, but it removes nothing."""
     cfg = _read_json(CATALOG_ROOTS_PATH)
     has_ondemand = ONDEMAND_ROOTS and ondemand_root().is_dir()
+    builtin = {pstack_orca.ALIAS} if pstack_orca.ENABLED else set()   # ADR-0102
     if not isinstance(cfg, dict):
-        return {"ondemand"} if has_ondemand else None
-    aliases = {a for a in cfg if isinstance(a, str) and not a.startswith("_")}
+        return {"ondemand"} | builtin if has_ondemand else None
+    aliases = {a for a in cfg if isinstance(a, str) and not a.startswith("_")} | builtin
     if has_ondemand and "ondemand" not in aliases:
         real_od = os.path.realpath(ondemand_root())
         covered = any(

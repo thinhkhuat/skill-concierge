@@ -20,3 +20,7 @@ os.environ["AGENT_BRIDGE_CONFIG"] = "/nonexistent/cmd-agent-bridge-tests/config.
 # the file its keys replaced the sentinels test_engine_env.py pins and two tests failed. The
 # launcher reads the same variable, so its subprocess tests are covered too.
 os.environ["SKILL_CONCIERGE_ENGINE_ENV"] = "/nonexistent/skill-concierge-tests/engine-env.json"
+
+# Nor the operator's live Orca plugin snapshot: the pstack-orca source (ADR-0102) asks a resolver script
+# for it. Subprocess tests inherit this too.
+os.environ["SKILL_PSTACK_ORCA"] = "0"

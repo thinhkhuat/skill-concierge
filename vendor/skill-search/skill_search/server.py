@@ -62,6 +62,7 @@ from skill_search import skills_discovery as sd
 from skill_search.skills_discovery import discover_skills
 from skill_search import ports
 from skill_search import orca_bots
+from skill_search import pstack_orca
 
 
 def _load_local_engine_env() -> None:
@@ -1341,6 +1342,10 @@ def build_index(force: bool = False) -> dict:
     prune_scopes = sd.visible_scopes()
     prune_scopes |= sd.orphaned_scopes({stored[1] for stored in existing.values()} - prune_scopes,
                                        _read_project_volumes())
+    # ADR-0102: a pstack-orca pass that yielded nothing is a resolver outage, not a removal (the
+    # resolver can fail between two reads of one build), so its points stay.
+    if pstack_orca.ENABLED and all(d[2]["scope"] != pstack_orca.SCOPE for d in desired.values()):
+        prune_scopes.discard(pstack_orca.SCOPE)
     removed = _prunable(existing, desired, prune_scopes)
     _record_project_volumes({d[2]["scope"] for d in desired.values()})
     if removed:
@@ -1757,18 +1762,39 @@ def consult_candidates(queries: list[str], top_n: int = 20) -> str:
 _FRONTMATTER_BLOCK = re.compile(r"---\r?\n.*?\r?\n---[ \t]*\r?\n", re.DOTALL)
 
 
-def _text_with_folder(path: str, materialized_note: str | None = None) -> str:
+def _text_with_folder(path: str, materialized_note: str | None = None,
+                      folder: Path | None = None) -> str:
     """The SKILL.md text with one line, after its frontmatter, naming the skill's folder:
     a caller that reads the body instead of invoking the skill has no other way to resolve
     the files bundled beside it."""
     text = Path(path).read_text(encoding="utf-8")
-    note = (f"> Skill folder: `{Path(path).parent}`. Relative paths in this skill (`scripts/…`, "
+    note = (f"> Skill folder: `{folder or Path(path).parent}`. Relative paths in this skill (`scripts/…`, "
             "`references/…`), `${CLAUDE_SKILL_DIR}` and `$SKILL_DIR` mean this folder.\n")
     if materialized_note:
         note += f"> Materialized: {materialized_note}\n"
     head = _FRONTMATTER_BLOCK.match(text)
     cut = head.end() if head else 0
     return f"{text[:cut]}\n{note}\n{text[cut:]}"
+
+
+def _builtin_pstack(name: str) -> bool:
+    """True for a name the built-in pstack-orca source owns (a configured catalogue of that alias
+    wins, ADR-0102)."""
+    return (name.startswith(f"{pstack_orca.ALIAS}:")
+            and pstack_orca.ALIAS not in sd.catalog_roots())
+
+
+def _pstack_text(name: str, materialize: bool) -> str:
+    """ADR-0102: a pstack-orca body, read from the live snapshot under the fleet banner. Never
+    from the indexed path (an old snapshot folder can outlive an update), never copied or linked."""
+    found = pstack_orca.lookup(name)
+    if found is None:
+        return json.dumps({"error": f"skill '{name}' is not in the curated pstack-orca set, or "
+                                    "the pstack-orca source is unavailable"})
+    file, folder = found
+    note = "no: a live read-only source is never copied or linked" if materialize else None
+    return (f"{pstack_orca.BANNER}\n\n"
+            f"{_text_with_folder(str(file), materialized_note=note, folder=folder)}")
 
 
 def _blocked_error(name: str) -> str:
@@ -1798,6 +1824,8 @@ def get_skill(name: str, materialize: bool = False, target_dir: str | None = Non
     name = name.lstrip("/")
     if _blocked(name):   # ADR-0046: a disabled skill serves no body — search-filter + this
         return _blocked_error(name)
+    if _builtin_pstack(name):
+        return _pstack_text(name, materialize)
     # Fast path: resolve the file path from the index payload — O(1) lookup,
     # no walking/parsing every SKILL.md on disk.
     try:
@@ -1820,13 +1848,18 @@ def get_skill(name: str, materialize: bool = False, target_dir: str | None = Non
     # A skill moved into a catalogue is now `<alias>:<name>`; callers still hold the bare name.
     moved = [] if ":" in name else [
         s for s in skills if str(s.get("scope", "")).startswith("catalog:")
-        and name in (s["name"].split(":", 1)[1], Path(s["path"]).parent.name)]
+        and (name == s["name"].split(":", 1)[1]
+             or (not _builtin_pstack(s["name"]) and name == Path(s["path"]).parent.name))]
+    if len(moved) > 1:   # the built-in source never blurs a bare name another catalogue answers
+        moved = [s for s in moved if not _builtin_pstack(s["name"])] or moved
     if len(moved) > 1:
         return json.dumps({"error": f"skill '{name}' is in more than one catalogue; ask for one "
                                      "of: " + ", ".join(sorted(s["name"] for s in moved))})
     if moved:
         if _blocked(moved[0]["name"]):
             return _blocked_error(moved[0]["name"])
+        if _builtin_pstack(moved[0]["name"]):
+            return _pstack_text(moved[0]["name"], materialize)
         mat_note = _maybe_materialize(moved[0]["name"], materialize, target_dir=target_dir, bot=bot)
         return _text_with_folder(moved[0]["path"], materialized_note=mat_note)
     return json.dumps({"error": f"skill '{name}' not found"})
