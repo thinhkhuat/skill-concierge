@@ -2,9 +2,10 @@
 """Live smoke: one real headless turn per harness through the installed concierge.
 
 Doctor proves files and config exist; this proves the concierge runs. Each harness answers one
-side-effect-free prompt in its own empty temp folder (Cline's sits in Cline's home, which it trusts),
-with SKILL_CONCIERGE_LOG pointing at that folder, so every ledger row there came from that run and nothing reaches the live ledger, badges or
-auto-promotion. PASS needs both rows a working install writes:
+side-effect-free prompt in its own empty temp folder (Cline's sits in Cline's home, which Cline
+trusts), with SKILL_CONCIERGE_LOG pointing at that folder, so every ledger row there came from that
+run and nothing reaches the live ledger, badges or auto-promotion. PASS needs both rows a working
+install writes:
 
   offer   the per-turn enforcer ran retrieval (band offer or jev_skip; the turn row alone is written
           by ledger.py, and an early-exit band never touches the index)
