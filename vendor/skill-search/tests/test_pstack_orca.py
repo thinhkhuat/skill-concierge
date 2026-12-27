@@ -428,3 +428,103 @@ def test_search_and_consult_show_pstack_orca_and_no_stale_pstack_rows(tmp_path, 
             assert not [n for n in names if n.startswith("pstack:")]
             assert rows[0]["external"] == "pstack-orca"
             assert 'get_skill("' + want + '")' in rows[0].get("note", "")
+
+
+# --- the source inside a long-lived server ---------------------------------
+
+def test_search_and_consult_never_run_the_resolver(tmp_path, monkeypatch, index):
+    """The server runs tools inline: a slow resolver on the search path would stall every call."""
+    cmd = _resolver(tmp_path, monkeypatch, _upstream(tmp_path))
+    server.build_index()
+    monkeypatch.setattr(server, "_staleness_warning", lambda: None)
+    monkeypatch.setattr(server, "embed_queries", _fake_embed)
+    cmd.write_text(f"#!/bin/sh\n: > '{tmp_path / 'ran'}'\nexit 1\n")
+    for out in (server.search_skills("hillclimb playbook"),
+                server.consult_candidates(["hillclimb playbook"])):
+        assert json.loads(out)["results"][0]["name"] == "pstack-orca:hillclimb"
+    assert not (tmp_path / "ran").exists()
+
+
+def test_the_resolver_cannot_read_the_servers_stdin(tmp_path, monkeypatch):
+    """Under MCP, stdin is the protocol pipe: a child that reads it corrupts the session."""
+    root = _upstream(tmp_path)
+    _resolver(tmp_path, monkeypatch,
+              script=f"line=$(head -n 1)\n[ -z \"$line\" ] && printf '%s\\n' '{root}'\n")
+    read_end, write_end = os.pipe()
+    os.write(write_end, b"protocol bytes\n")
+    os.close(write_end)
+    saved = os.dup(0)
+    try:
+        os.dup2(read_end, 0)
+        assert pstack_orca.root() == root
+        assert os.read(0, 100) == b"protocol bytes\n"
+    finally:
+        os.dup2(saved, 0)
+        os.close(saved)
+        os.close(read_end)
+
+
+def test_a_non_zero_exit_is_a_failure_even_when_it_prints_a_folder(tmp_path, monkeypatch):
+    _resolver(tmp_path, monkeypatch, script=f"printf '%s\\n' '{_upstream(tmp_path)}'\nexit 3\n")
+    assert _pstack(sd.discover_skills()) == {}
+
+
+def test_an_outage_after_a_recovery_is_reported_again(tmp_path, monkeypatch, caplog):
+    root = _upstream(tmp_path)
+    cmd = _resolver(tmp_path, monkeypatch, script="exit 1\n")
+    with caplog.at_level("WARNING", logger="skill_search"):
+        assert pstack_orca.root() is None
+        cmd.write_text(f"#!/bin/sh\nprintf '%s\\n' '{root}'\n")
+        assert pstack_orca.root() == root
+        cmd.write_text("#!/bin/sh\nexit 1\n")
+        assert pstack_orca.root() is None
+    assert caplog.text.count("pstack-orca source skipped") == 2
+
+
+def test_a_file_that_links_out_of_the_snapshot_is_not_served(tmp_path, monkeypatch, caplog):
+    root = _upstream(tmp_path)
+    _resolver(tmp_path, monkeypatch, root)
+    outside = tmp_path / "outside.md"
+    outside.write_text("---\ndescription: not from the snapshot\n---\nbody\n")
+    inside = root / "skills" / "arena" / "SKILL.md"
+    inside.unlink()
+    inside.symlink_to(outside)
+    with caplog.at_level("WARNING", logger="skill_search"):
+        assert "pstack-orca:arena" not in _pstack(sd.discover_skills())
+    assert "not readable in the live snapshot: arena" in caplog.text
+    assert "error" in json.loads(server.get_skill("pstack-orca:arena"))
+
+
+def test_a_long_playbook_opening_is_capped(tmp_path, monkeypatch):
+    root = _upstream(tmp_path)
+    (root / "skills" / "poteto-mode" / "playbooks" / "eval.md").write_text(
+        "### Eval\n\n" + "A long sentence about evaluation. " * 100)
+    _resolver(tmp_path, monkeypatch, root)
+    assert len(_pstack(sd.discover_skills())["pstack-orca:eval"]["description"]) == 600
+
+
+def test_the_whole_cache_escape_hatch_also_restores_other_caches(tmp_path, monkeypatch):
+    _codex_cache(tmp_path, monkeypatch, "pstack@pstack-claude")
+    _claude_settings(tmp_path, monkeypatch, {"pstack@pstack-claude": False})
+    monkeypatch.setattr(sd, "SKILL_PLUGIN_FILTER", False)
+    assert "pstack:pstack-skill" in {s["name"] for s in sd.discover_skills()}
+
+
+def test_a_configured_catalogue_of_the_same_alias_is_pruned_like_any_other(tmp_path, monkeypatch, index):
+    _resolver(tmp_path, monkeypatch, script="exit 1\n")
+    mine = tmp_path / "mine"
+    _skill_file(mine / "own-skill", "own-skill")
+    (tmp_path / "catalog-roots.json").write_text(json.dumps({"pstack-orca": {"path": str(mine)}}))
+    server.build_index()
+    assert "pstack-orca:own-skill" in index()
+    shutil.rmtree(mine / "own-skill")
+    server.build_index()
+    assert "pstack-orca:own-skill" not in index()
+
+
+def test_the_engine_build_id_moves_when_the_source_module_changes(tmp_path, monkeypatch):
+    before = server._engine_build()
+    edited = tmp_path / "pstack_orca.py"
+    edited.write_bytes(Path(pstack_orca.__file__).read_bytes() + b"\n# edited\n")
+    monkeypatch.setattr(pstack_orca, "__file__", str(edited))
+    assert server._engine_build() != before

@@ -256,8 +256,8 @@ CLAUDE_SETTINGS_JSON = Path(os.environ.get(
     Path.home() / ".claude" / "settings.json"))
 # Escape hatch: `=0` restores the pre-filter behaviour (index the whole cache).
 SKILL_PLUGIN_FILTER = os.environ.get("SKILL_PLUGIN_FILTER", "1") != "0"
-# ADR-0102: a plugin Claude's settings switch off is left out of EVERY harness's plugin cache, not
-# only Claude's. The Codex, OMP and ZCode caches are globbed without their own enablement manifest,
+# ADR-0102: a plugin Claude's settings switch off is left out of the Codex, OMP and ZCode plugin
+# caches too, not only Claude's (Hermes plugins carry no marketplace id to match). The Codex, OMP and ZCode caches are globbed without their own enablement manifest,
 # so a plugin the user turned off kept coming back through another harness's copy (live case:
 # `pstack@pstack-claude`, 70 rows from the Codex cache). `=0` restores the Claude-only rule.
 SKILL_PLUGIN_DISABLE_EVERYWHERE = os.environ.get("SKILL_PLUGIN_DISABLE_EVERYWHERE", "1") != "0"
@@ -533,7 +533,8 @@ def _catalog_skills() -> list[dict]:
     scope `catalog:<alias>`. One level deep like every other root (the `*` glob),
     never recursive."""
     out: list[dict] = []
-    for alias, spec in sorted(catalog_roots().items()):
+    roots = catalog_roots()
+    for alias, spec in sorted(roots.items()):
         for raw in sorted(glob.glob(str(spec["path"] / "*" / "SKILL.md"))):
             p = Path(raw)
             if not _catalog_dir_admitted(p.parent.name, spec):
@@ -545,7 +546,7 @@ def _catalog_skills() -> list[dict]:
             skill["scope"] = f"catalog:{alias}"
             out.append(skill)
     # ADR-0102: the built-in pstack-orca source. A configured catalogue of the same alias wins.
-    if pstack_orca.ALIAS not in catalog_roots():
+    if pstack_orca.ALIAS not in roots:
         out += pstack_orca.skills(parse_skill)
     return out
 
@@ -1187,7 +1188,7 @@ def _cache_plugin_key(path) -> str | None:
 
 def _without_claude_disabled(paths: list[Path]) -> list[Path]:
     """`paths` minus every plugin-cache file whose plugin Claude's settings switch off."""
-    if not (SKILL_PLUGIN_FILTER and SKILL_PLUGIN_DISABLE_EVERYWHERE):
+    if not SKILL_PLUGIN_DISABLE_EVERYWHERE:
         return paths
     off = _layered_plugin_exclusions()
     return [p for p in paths if _cache_plugin_key(p) not in off] if off else paths
@@ -1198,8 +1199,8 @@ def _plugin_paths() -> list[Path]:
 
     Claude hits are enumerated ROOT-RELATIVELY from installed_plugins.json
     installPaths (registry ids, union enablement — see _installed_plugin_entries),
-    narrowed to installed+enabled. Codex and OMP hits are unfiltered whole-cache
-    globs: Codex tracks enablement in config.toml (TOML, not stdlib-parseable on
+    narrowed to installed+enabled. Codex and OMP hits are whole-cache globs, filtered
+    only by Claude's off-switch (ADR-0102): Codex tracks enablement in config.toml (TOML, not stdlib-parseable on
     the 3.10 floor), and OMP ships no manifest seam either — a few stale entries
     beat a blind spot over an entire harness's skill universe. OMP's cache holds
     only INSTALLED plugins by construction (node_modules/ is a symlink farm back
@@ -1514,7 +1515,7 @@ def visible_scopes() -> set[str]:
             pass
     if SYNCED_ROOTS:
         scopes.add("claude-synced")
-    if pstack_orca.root() is not None:          # ADR-0102: absent like a missing catalogue folder
+    if pstack_orca.ENABLED:     # ADR-0102: no resolver run here, this is on every search
         scopes.add(pstack_orca.SCOPE)
     return scopes | {f"catalog:{a}" for a in catalog_roots()}
 
@@ -1526,10 +1527,9 @@ def _configured_catalog_aliases() -> set[str] | None:
     An absent file switches catalogs off for discovery and search, but it removes nothing."""
     cfg = _read_json(CATALOG_ROOTS_PATH)
     has_ondemand = ONDEMAND_ROOTS and ondemand_root().is_dir()
-    builtin = {pstack_orca.ALIAS} if pstack_orca.ENABLED else set()   # ADR-0102
     if not isinstance(cfg, dict):
-        return {"ondemand"} | builtin if has_ondemand else None
-    aliases = {a for a in cfg if isinstance(a, str) and not a.startswith("_")} | builtin
+        return {"ondemand"} if has_ondemand else None
+    aliases = {a for a in cfg if isinstance(a, str) and not a.startswith("_")}
     if has_ondemand and "ondemand" not in aliases:
         real_od = os.path.realpath(ondemand_root())
         covered = any(

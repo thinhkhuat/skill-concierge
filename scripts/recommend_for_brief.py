@@ -28,7 +28,7 @@ ENGINE = ROOT / "vendor" / "skill-search"
 if str(ENGINE) not in sys.path:
     sys.path.insert(0, str(ENGINE))
 
-from skill_search import orca_bots, ports, skills_discovery  # noqa: E402
+from skill_search import orca_bots, ports, pstack_orca, skills_discovery  # noqa: E402
 
 _WORD_RE = re.compile(r"[a-z0-9]+")
 
@@ -185,6 +185,12 @@ def _tokens(text: str) -> set[str]:
     return {w for w in _WORD_RE.findall(text.lower()) if len(w) > 1}
 
 
+def _public_path(scope: str, path: str) -> str:
+    """The body path to hand out. None for the live pstack-orca source (ADR-0102): reading the
+    upstream file directly would skip the fleet banner that get_skill prepends."""
+    return "" if scope == pstack_orca.SCOPE else path
+
+
 def _build_candidate(skill: dict, scope: str) -> dict:
     is_ext = bool(skill.get("external") or scope.startswith("catalog:"))
     return {
@@ -193,7 +199,7 @@ def _build_candidate(skill: dict, scope: str) -> dict:
         "scope": scope,
         "tier": "external" if is_ext else "installed",
         "origin": "external" if is_ext else scope.split(":", 1)[0].split("-", 1)[0],
-        "path": str(skill.get("path") or ""),
+        "path": _public_path(scope, str(skill.get("path") or "")),
     }
 
 
@@ -323,7 +329,7 @@ def _semantic_candidates(
                     "tier": tier,
                     "origin": "external" if tier == "external" else str(pl.get("scope", "claude")).split(":", 1)[0].split("-", 1)[0],
                     "score": round(float(top.get("score", 0.0)), 4),
-                    "path": str(pl.get("path") or ""),
+                    "path": _public_path(str(pl.get("scope") or ""), str(pl.get("path") or "")),
                 }
             )
         return out

@@ -461,14 +461,14 @@ def _engine_build() -> str:
     build alongside the signature lets a reader tell "the disk moved" (reindex) apart from
     "we are different builds" (restart), instead of blaming the disk for both.
 
-    Only these two modules are hashed because only they can move the parsed text:
-    `_disk_signature` depends on `discover_skills()` (skills_discovery) and on
-    `_skill_text`/`_content_hash` (this module). If skill parsing ever moves to a third
-    module, add it here or the id silently stops discriminating and this bug returns
-    with no test failure.
+    Only these three modules are hashed because only they can move the parsed text:
+    `_disk_signature` depends on `discover_skills()` (skills_discovery, and pstack_orca for its
+    allowlist and playbook parser) and on `_skill_text`/`_content_hash` (this module). If skill
+    parsing ever moves to another module, add it here or the id silently stops discriminating
+    and this bug returns with no test failure.
     """
     h = hashlib.md5()
-    for mod in (__file__, sd.__file__):
+    for mod in (__file__, sd.__file__, pstack_orca.__file__):
         try:
             h.update(Path(mod).read_bytes())
         except Exception:
@@ -1344,7 +1344,8 @@ def build_index(force: bool = False) -> dict:
                                        _read_project_volumes())
     # ADR-0102: a pstack-orca pass that yielded nothing is a resolver outage, not a removal (the
     # resolver can fail between two reads of one build), so its points stay.
-    if pstack_orca.ENABLED and all(d[2]["scope"] != pstack_orca.SCOPE for d in desired.values()):
+    if (pstack_orca.ENABLED and pstack_orca.ALIAS not in sd.catalog_roots()
+            and all(d[2]["scope"] != pstack_orca.SCOPE for d in desired.values())):
         prune_scopes.discard(pstack_orca.SCOPE)
     removed = _prunable(existing, desired, prune_scopes)
     _record_project_volumes({d[2]["scope"] for d in desired.values()})

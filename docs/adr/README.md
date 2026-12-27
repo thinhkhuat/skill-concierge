@@ -110,7 +110,7 @@ future maintainer (or agent) does not have to reverse-engineer intent from code 
 
 | [0100](0100-hermes-agent-nona-harness-parity.md) | Hermes Agent as the ninth harness: a Hermes user plugin (`adapters/hermes/plugin/`) carries every Claude Code gate (`pre_llm_call` doctrine + enforcer, `pre_tool_call` blocklist, `post_tool_call` ledger, `transform_tool_result` exclusion echo, `on_session_start` self-heal); two new discovery roots behind `SKILL_HERMES_ROOTS`; and the finding that a connected MCP server is not a visible tool until `mcp-skill-search` joins `platform_toolsets.<surface>` | Accepted | 2026-11-08 |
 | [0101](0101-short-session-start-trigger.md) | SessionStart injects a short trigger (`skill-first-trigger.md`) that points at the full order instead of the full order itself; `SKILL_DOCTRINE_SHORT=0` restores it | Accepted |
-| [0102](0102-live-pstack-orca-source-and-claude-disable-everywhere.md) | A curated live `pstack-orca` source (zero copies, fleet banner), and a plugin switched off in Claude leaves every harness's plugin cache | Accepted |
+| [0102](0102-live-pstack-orca-source-and-claude-disable-everywhere.md) | A curated live `pstack-orca` source (zero copies, fleet banner), and a plugin switched off in Claude also leaves the Codex, OMP and ZCode plugin caches | Accepted |
 
 ## Status values
 

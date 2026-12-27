@@ -12,8 +12,9 @@ All notable changes to **skill-concierge**. Format loosely follows
   `pstack-orca:<name>`, read in place through `~/.local/bin/pstack-orca-root`. Nothing is copied or
   linked; `get_skill` prepends a two-line fleet banner and `materialize_skill` refuses them. A
   missing or failing resolver logs one line, keeps the indexed rows and never breaks search.
-  `SKILL_PSTACK_ORCA=0` removes it. **Needs a reindex after install.**
-- **A plugin switched off in Claude leaves every harness's plugin cache.** `pstack@pstack-claude`
+  `scripts/recommend_for_brief.py` hands out no file path for them.
+  `SKILL_PSTACK_ORCA=0` (set machine-wide) removes it. **Needs a reindex after install.**
+- **A plugin switched off in Claude also leaves the Codex, OMP and ZCode plugin caches.** `pstack@pstack-claude`
   kept returning through the Codex cache. This also drops it from semantic search under Codex,
   where it is still enabled. `SKILL_PLUGIN_DISABLE_EVERYWHERE=0` restores the old rule.
 

@@ -139,6 +139,8 @@ def root() -> Path | None:
         why = said[-1][:200] if said else f"exit {done.returncode}, no folder"
         _warn_once(f"{ALIAS} source skipped: resolver {ROOT_CMD} failed: {why}")
         return None
+    # Recovered: the next outage is news again.
+    _reported.difference_update({m for m in _reported if m.startswith(f"{ALIAS} source skipped")})
     return Path(folder)
 
 

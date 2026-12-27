@@ -386,3 +386,26 @@ def test_recommend_for_brief_semantic_filters_foreign_and_sends_qdrant_filter(tm
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_recommend_for_brief_gives_no_path_for_a_live_pstack_orca_row(tmp_path):
+    """A path would let a bot read the upstream file without the fleet banner get_skill adds."""
+    env, home = _setup_env_fixture(tmp_path)
+    root = tmp_path / "snapshot"
+    playbooks = root / "skills" / "poteto-mode" / "playbooks"
+    playbooks.mkdir(parents=True)
+    (playbooks / "hillclimb.md").write_text(
+        "### Hillclimb\n\nImprove one measurable metric by iterating.\n", encoding="utf-8")
+    resolver = home / ".local" / "bin" / "pstack-orca-root"
+    resolver.parent.mkdir(parents=True)
+    resolver.write_text(f"#!/bin/sh\nprintf '%s\\n' '{root}'\n", encoding="utf-8")
+    resolver.chmod(0o755)
+    res = subprocess.run(
+        [sys.executable, str(SCRIPT), "--goal", "hillclimb improve one measurable metric",
+         "--bot", "r-d", "--top-k", "5", "--include-external", "--offline"],
+        env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert res.returncode == 0, res.stderr + res.stdout
+    rows = {row["name"]: row for row in json.loads(res.stdout)["results"]}
+    assert rows["pstack-orca:hillclimb"]["path"] == ""
+    assert all(row["path"] for name, row in rows.items() if not name.startswith("pstack-orca:"))
