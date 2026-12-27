@@ -741,6 +741,10 @@ OpenCode smoke turns still landed in live memory in 0.66.0 and 0.66.1. Since 0.6
 The 36 smoke rows written earlier were removed on 2026-10-10 with Thinh's yes (backup:
 `~/_ARCHIVE/skill-concierge-smoke-wipe-261010/mnemosyne-before-smoke-row-cleanup-261010.db`).
 
+**Cline's folder.** Cline refuses a headless run in an untrusted folder, so its smoke folder sits under Cline's home
+(`CLINE_DIR`, else `~/.cline`). A failed or interrupted run leaves `sc-smoke-cline-*` there, where no system temp
+cleanup reaches it: remove it once read.
+
 **Smoke prompt.** The smoke's prompt is neutral on purpose. An earlier prompt said "do not invoke any skill", which
 took the enforcer's negation exit before retrieval, so a broken index still passed. PASS now needs an offer row whose
 band is `offer`, `jev_skip`, `getaway` or `intent_skip`, the bands decided after the index lookup, with no outage fallback.

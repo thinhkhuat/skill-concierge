@@ -9,7 +9,7 @@ All notable changes to **skill-concierge**. Format loosely follows
 
 - **The release smoke no longer fails Cline as "not a trusted folder".** `scripts/smoke.py` now puts
   Cline's throwaway folder under Cline's own home (`CLINE_DIR`, else `~/.cline`), which Cline trusts
-  by itself. No trust entry is added and `CLINE_TRUST_WORKSPACE` stays unset.
+  by itself. The smoke adds no trust entry and does not set `CLINE_TRUST_WORKSPACE`.
 - `AGENTS.md` names the `palate@palate` exemption from the Claude plugin off-switch.
 
 ## [0.79.0] - 2026-12-28

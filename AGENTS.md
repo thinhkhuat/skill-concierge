@@ -158,7 +158,7 @@ The keep-off map (`~/.claude/skill-concierge/keep-off.json`) is consent-only and
 | `SKILL_ORCA_STRICT_OPTION_B` | OFF | Reject `search_skills(..., bot=...)` calls when active embedder violates Option B (`embeddinggemma-2:270m`, 768-dim) | — |
 | `SKILL_PSTACK_ORCA` | ON | Curated live `pstack-orca` principles, playbooks and workflows as the external catalogue `pstack-orca`, served with a two-line fleet banner, never copied | [0102](docs/adr/0102-live-pstack-orca-source-and-claude-disable-everywhere.md) |
 | `SKILL_PSTACK_ORCA_ROOT_CMD` | unset = (empty) | Resolver script that prints the live `pstack-orca` folder (empty = `~/.local/bin/pstack-orca-root`) | [0102](docs/adr/0102-live-pstack-orca-source-and-claude-disable-everywhere.md) |
-| `SKILL_PLUGIN_DISABLE_EVERYWHERE` | ON | A plugin switched off in Claude's settings is left out of the Codex, OMP and ZCode plugin caches too. `palate@palate` is exempt and never dropped (`CLAUDE_OFF_SWITCH_EXEMPT`) | [0102](docs/adr/0102-live-pstack-orca-source-and-claude-disable-everywhere.md) |
+| `SKILL_PLUGIN_DISABLE_EVERYWHERE` | ON | A plugin switched off in Claude's settings is left out of the Codex, OMP and ZCode plugin caches too. `palate@palate` is exempt (`CLAUDE_OFF_SWITCH_EXEMPT`): its copies in those three caches stay | [0102](docs/adr/0102-live-pstack-orca-source-and-claude-disable-everywhere.md) |
 
 **Scripts** (offline tools, never per turn)
 

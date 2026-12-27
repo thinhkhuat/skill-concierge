@@ -149,10 +149,11 @@ def test_cline_runs_inside_its_own_trusted_home(sandbox, monkeypatch):
     assert smoke._workdir("claude").parent == sandbox.resolve()      # only Cline moves
 
 
-def test_cline_without_a_home_uses_the_temp_folder_and_creates_nothing(sandbox, monkeypatch):
-    monkeypatch.setenv("CLINE_DIR", str(sandbox / "absent"))
-    assert smoke._workdir("cline").parent == sandbox.resolve()
-    assert not (sandbox / "absent").exists()
+def test_cline_home_defaults_to_dot_cline(sandbox, monkeypatch):
+    (sandbox / ".cline").mkdir()
+    monkeypatch.delenv("CLINE_DIR", raising=False)
+    monkeypatch.setenv("HOME", str(sandbox))
+    assert smoke._workdir("cline").parent == (sandbox / ".cline").resolve()
 
 
 # ---- full output kept; ledger grace ----------------------------------------------------------
