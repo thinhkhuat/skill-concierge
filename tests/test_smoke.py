@@ -48,6 +48,11 @@ def test_bands_decided_after_the_index_lookup_pass():
         assert smoke.verdict([{"ev": "offer", "band": band}, {"ev": "search"}])[0] == "PASS", band
 
 
+def test_the_docstring_names_every_passing_band():
+    offer_line = smoke.__doc__.split("\n  offer ", 1)[1].split("\n  search ", 1)[0]
+    assert [b for b in smoke.RETRIEVAL_BANDS if b not in offer_line] == []
+
+
 def test_an_outage_fallback_fails_even_on_a_retrieval_band():
     for fb in ("embed_timeout", "embed_down", "qdrant_down"):
         status, detail = smoke.verdict([{"ev": "offer", "band": "offer", "fallback": fb}, {"ev": "search"}])
@@ -60,8 +65,9 @@ def test_an_empty_ledger_fails_on_both_signals():
     assert status == "FAIL" and "offer" in detail and "search" in detail
 
 
-def test_a_missing_command_line_fails_instead_of_skipping():
-    assert smoke.verdict([{"ev": "offer", "band": "offer"}, {"ev": "search"}], cli_found=False)[0] == "FAIL"
+def test_a_missing_command_line_reads_as_not_installed():
+    rows = [{"ev": "offer", "band": "offer"}, {"ev": "search"}]
+    assert smoke.verdict(rows, cli_found=False)[0] == "NOT INSTALLED"
 
 
 def test_zcode_is_unproven_and_fails_the_run_unless_accepted(capsys):
@@ -115,6 +121,50 @@ def sandbox(tmp_path, monkeypatch):
 def _fake_cli(sandbox: Path, monkeypatch, body: str) -> None:
     exe = _script(sandbox / "fake-cli", body)
     monkeypatch.setattr(smoke, "CLI", {"claude": (exe, [exe])})
+
+
+# ---- a harness that is not installed (no CLI on PATH) ---------------------------------------
+
+WRITES_BOTH_ROWS = '''
+import os
+log = os.path.join(os.environ["SKILL_CONCIERGE_LOG"], "skill-invocation-ledger.log")
+open(log, "a").write('{"ev": "offer", "band": "offer"}\\n{"ev": "search"}\\n')
+'''
+
+
+def _claude_and_missing_dsh(sandbox: Path, monkeypatch, claude_body: str) -> None:
+    exe = _script(sandbox / "fake-cli", claude_body)
+    gone = str(sandbox / "no-such-cli")
+    monkeypatch.setattr(smoke, "CLI", {"claude": (exe, [exe]), "dsh": (gone, [gone])})
+    monkeypatch.setattr(smoke, "LEDGER_GRACE", 0.5)
+
+
+def test_an_uninstalled_harness_does_not_block_a_passing_release(sandbox, monkeypatch, capsys):
+    _claude_and_missing_dsh(sandbox, monkeypatch, WRITES_BOTH_ROWS)
+    assert smoke.main(["claude", "dsh"]) == 0
+    out = capsys.readouterr().out
+    dsh = next(line for line in out.splitlines() if " dsh " in line)
+    assert "NOT INSTALLED" in dsh and "advisory" not in dsh
+    assert "smoke: OK (not installed: dsh)" in out
+
+
+def test_an_installed_harness_that_breaks_still_fails_beside_an_uninstalled_one(sandbox, monkeypatch, capsys):
+    _claude_and_missing_dsh(sandbox, monkeypatch, "pass\n")
+    assert smoke.main(["claude", "dsh"]) == 1
+    out = capsys.readouterr().out
+    assert "FAIL" in next(line for line in out.splitlines() if " claude " in line)
+
+
+def test_a_run_that_proves_no_harness_fails_when_one_is_not_installed(sandbox, monkeypatch, capsys):
+    _claude_and_missing_dsh(sandbox, monkeypatch, "pass\n")
+    assert smoke.main(["dsh"]) == 1
+    assert smoke.main(["dsh", "zcode", "--advisory", "zcode"]) == 1
+    assert "no harness passed" in capsys.readouterr().out
+
+
+def test_strict_holds_an_uninstalled_harness_to_the_gate(sandbox, monkeypatch):
+    _claude_and_missing_dsh(sandbox, monkeypatch, WRITES_BOTH_ROWS)
+    assert smoke.main(["claude", "dsh", "--strict"]) == 1
 
 
 # ---- scrubbed environment --------------------------------------------------------------------

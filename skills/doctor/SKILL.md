@@ -83,8 +83,8 @@ the engine's own `skill-search --health`, so the two never drift.
    ```
 
    It runs one real headless turn per harness and passes a harness only when its temp ledger holds an `offer`
-   row and a `search` row. It spends one model call per harness. A missing CLI is FAIL; ZCode has no command
-   line and shows UNPROVEN. A harness in `--advisory` (default `$SMOKE_ADVISORY`) still reports but does not block. Do not claim a harness works on doctor
+   row and a `search` row. It spends one model call per harness. A CLI not on PATH is NOT INSTALLED and does not
+   block unless nothing passes; ZCode has no command line and shows UNPROVEN. A harness in `--advisory` (default `$SMOKE_ADVISORY`) still reports but does not block. Do not claim a harness works on doctor
    alone.
 
 ## Symptom → check shortcuts
