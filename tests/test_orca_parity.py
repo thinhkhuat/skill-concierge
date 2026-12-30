@@ -203,7 +203,8 @@ def test_audit_counts_the_claude_plugin_for_claude_bots_only(tmp_path):
 
 
 @pytest.mark.parametrize("case", ["off_for_user", "off_in_bot_project", "off_in_bot_local", "not_installed",
-                                  "no_server_in_plugin", "profile_wants_direct_entry"])
+                                  "installed_for_another_project", "no_server_in_plugin",
+                                  "profile_wants_direct_entry"])
 def test_audit_still_warns_when_the_plugin_does_not_cover_the_claude_bot(tmp_path, case):
     bots_dir, profiles_path = _setup_orca_fixture(tmp_path)
     _drop_direct_entries(bots_dir)
@@ -216,6 +217,10 @@ def test_audit_still_warns_when_the_plugin_does_not_cover_the_claude_bot(tmp_pat
         (bots_dir / "builder" / ".claude" / name).write_text(off, encoding="utf-8")
     elif case == "not_installed":
         registry.write_text('{"plugins": {}}', encoding="utf-8")
+    elif case == "installed_for_another_project":
+        data = json.loads(registry.read_text(encoding="utf-8"))
+        data["plugins"][PLUGIN][0].update(scope="project", projectPath=str(tmp_path / "elsewhere"))
+        registry.write_text(json.dumps(data), encoding="utf-8")
     elif case == "profile_wants_direct_entry":
         cfg = json.loads(profiles_path.read_text(encoding="utf-8"))
         cfg["bots"]["builder"]["direct_mcps"] = ["skill-search"]
