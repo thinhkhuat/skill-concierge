@@ -22,6 +22,7 @@ TIER_BOOSTS = {
     "core": 0.02,
 }
 ROLE_BOOST_MIN_SCORE = 0.25
+PLUGIN_ID = "skill-concierge@skill-concierge"
 
 
 def default_bots_dir() -> Path:
@@ -210,12 +211,40 @@ def _wrapper_model(wrapper_path: Path) -> str | None:
     return None
 
 
+def _plugin_provides_skill_search(bot_dir: Path, user_settings: Path, plugin_registry: Path) -> bool:
+    """True when this bot's Claude session gets `skill-search` from the skill-concierge plugin:
+    switched on in `enabledPlugins` (user settings, then the bot's project and local settings; the
+    later file wins) and installed for the user with an `.mcp.json` that declares the server. The
+    fleet sync writes no direct `.orca/bot-tools.json` entry for such a bot."""
+    enabled = False
+    for f in (user_settings, bot_dir / ".claude" / "settings.json", bot_dir / ".claude" / "settings.local.json"):
+        layer = _read_json(f).get("enabledPlugins")
+        if isinstance(layer, dict) and PLUGIN_ID in layer:
+            enabled = layer[PLUGIN_ID] is True
+    plugins = _read_json(plugin_registry).get("plugins")
+    if not enabled or not isinstance(plugins, dict):
+        return False
+    for entry in plugins.get(PLUGIN_ID) or []:
+        if not isinstance(entry, dict) or entry.get("scope", "user") != "user" or not entry.get("installPath"):
+            continue
+        mcp = _read_json(Path(str(entry["installPath"])) / ".mcp.json")
+        servers = mcp.get("mcpServers", mcp)
+        if isinstance(servers, dict) and "skill-search" in servers:
+            return True
+    return False
+
+
 def audit_orca_fleet(
     bots_dir: Path | None = None,
     profiles_path: Path | None = None,
+    user_settings: Path | None = None,
+    plugin_registry: Path | None = None,
 ) -> dict:
     """Audit live Orca bots for agy/claude/pi parity and strict Option B embeddinggemma-2:270m."""
     bdir = bots_dir or default_bots_dir()
+    claude_dir = Path.home() / ".claude"
+    user_settings = user_settings or claude_dir / "settings.json"
+    plugin_registry = plugin_registry or claude_dir / "plugins" / "installed_plugins.json"
     ppath = profiles_path or default_profiles_path(bdir)
     if not bdir.is_dir():
         return {"ok": True, "installed": False, "bots": {}, "problems": []}
@@ -245,6 +274,7 @@ def audit_orca_fleet(
         bot_json = _read_json(bot_dir / "bot.json")
         runtime = str(bot_json.get("agent") or (bots_cfg.get(name) or {}).get("runtime") or "?")
         b_probs: list[str] = []
+        via_plugin = False
 
         wrapper = bot_dir / ".orca" / "wrappers" / "skill-search-mcp.sh"
         if not wrapper.is_file():
@@ -276,9 +306,16 @@ def audit_orca_fleet(
             bt = _read_json(bt_path)
             servers = [s.get("name") for s in (bt.get("servers") or []) if isinstance(s, dict)]
             if "skill-search" not in servers:
-                b_probs.append(".orca/bot-tools.json missing skill-search")
+                # `direct_mcps` asks the fleet sync for a direct entry even when a plugin has it.
+                direct = (bots_cfg.get(name) or {}).get("direct_mcps") or []
+                if (runtime == "claude" and "skill-search" not in direct
+                        and _plugin_provides_skill_search(bot_dir, user_settings, plugin_registry)):
+                    via_plugin = True
+                else:
+                    b_probs.append(".orca/bot-tools.json missing skill-search")
 
-        bot_reports[name] = {"runtime": runtime, "ok": not b_probs, "problems": b_probs}
+        bot_reports[name] = {"runtime": runtime, "ok": not b_probs, "problems": b_probs,
+                             "skill_search_via_plugin": via_plugin}
         problems.extend(f"{name}: {p}" for p in b_probs)
 
     return {"ok": not problems, "installed": True, "bots": bot_reports, "problems": problems}
