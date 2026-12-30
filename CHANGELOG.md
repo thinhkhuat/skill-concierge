@@ -25,6 +25,14 @@ All notable changes to **skill-concierge**. Format loosely follows
   Cline's throwaway folder under Cline's own home (`CLINE_DIR`, else `~/.cline`), which Cline trusts
   by itself. The smoke adds no trust entry and does not set `CLINE_TRUST_WORKSPACE`.
 - `AGENTS.md` names the `palate@palate` exemption from the Claude plugin off-switch.
+- **The release smoke no longer fails on an uninstalled harness.** A harness whose CLI is not on PATH (`dsh`
+  since 2026-12-19) reports NOT INSTALLED and does not block; `--strict` still blocks on it, and a run with such
+  a row and no PASS fails. An installed harness that breaks is still FAIL.
+- **`doctor` no longer warns that plugin-covered Claude bots are missing `skill-search`.** The Orca fleet check
+  counts the enabled, installed `skill-concierge` plugin, which the fleet sync relies on instead of writing a
+  direct `.orca/bot-tools.json` entry.
+- Wording: the smoke docstring names all four passing bands, `VENDORED.md` limits the `palate@palate` exemption
+  to the Codex, OMP and ZCode caches, and [caveats §30](docs/caveats.md) notes the symlinked-`~/.cline` case.
 - **`get_skill` no longer serves a `Fable` default or a `/tmp` path from `pstack-orca`.** In
   `pstack-orca:arena` the runner and cross-judge defaults give way to an instruction to read
   `~/.config/pstack-orca/models.json` and stop with an error if it or the role is missing, `Fable`
