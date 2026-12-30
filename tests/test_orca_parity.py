@@ -240,6 +240,7 @@ def test_doctor_orca_row_reports_plugin_covered_bots_as_aligned(tmp_path, monkey
     doctor = importlib.util.module_from_spec(spec)
     monkeypatch.setattr(sys, "path", list(sys.path))
     spec.loader.exec_module(doctor)
+    monkeypatch.setattr(doctor, "_MCP_ENV", {})   # the embedder settings of this shell are not under test
     monkeypatch.setattr(doctor, "SETTINGS", settings)
     monkeypatch.setattr(doctor, "CLAUDE_PLUGINS_FILE", registry)
     row = doctor.check_orca()
