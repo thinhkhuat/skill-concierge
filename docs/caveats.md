@@ -743,7 +743,9 @@ The 36 smoke rows written earlier were removed on 2026-10-10 with Thinh's yes (b
 
 **Cline's folder.** Cline refuses a headless run in an untrusted folder, so its smoke folder sits under Cline's home
 (`CLINE_DIR`, else `~/.cline`). A failed or interrupted run leaves `sc-smoke-cline-*` there, where no system temp
-cleanup reaches it: remove it once read.
+cleanup reaches it: remove it once read. A symlinked `~/.cline` would likely be refused, because the smoke resolves
+the folder to its real path while Cline compares it with the unresolved home (read from Cline 3.0.77, never run);
+on the M4x it is a real folder.
 
 **Smoke prompt.** The smoke's prompt is neutral on purpose. An earlier prompt said "do not invoke any skill", which
 took the enforcer's negation exit before retrieval, so a broken index still passed. PASS now needs an offer row whose
