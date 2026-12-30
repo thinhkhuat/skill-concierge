@@ -45,7 +45,8 @@ Run `doctor.py` (or the `skill-concierge:doctor` skill) before **and** after any
 touches the engine, MCP wiring, or overrides. A green `status: OK` is a precondition, not the
 proof that a harness works: `scripts/smoke.py` is ([ADR-0090](docs/adr/0090-live-smoke-is-the-release-proof.md)).
 It runs one headless turn per harness in its own temp ledger and passes only on an `offer` row (band `offer`, `jev_skip`, `getaway` or `intent_skip` with no outage fallback, so retrieval ran) **and** a
-`search` row; a missing CLI is FAIL, ZCode is UNPROVEN. A harness named in `--advisory` (default `$SMOKE_ADVISORY`) still prints its row but does not block.
+`search` row. A harness whose CLI is not on PATH is NOT INSTALLED and does not block (`--strict` makes it
+block), but a run with such a row and no PASS fails; ZCode is UNPROVEN. A harness named in `--advisory` (default `$SMOKE_ADVISORY`) still prints its row but does not block.
 
 **Release order:** bump versions → `python3 scripts/driftcheck.py driftcheck.json` → commit →
 `adapters/install-all.sh` (installs the local commit, then runs the smoke) → push only when it ends green.

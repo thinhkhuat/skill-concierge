@@ -7,16 +7,19 @@ trusts), with SKILL_CONCIERGE_LOG pointing at that folder, so every ledger row t
 run and nothing reaches the live ledger, badges or auto-promotion. PASS needs both rows a working
 install writes:
 
-  offer   the per-turn enforcer ran retrieval (band offer or jev_skip; the turn row alone is written
-          by ledger.py, and an early-exit band never touches the index)
+  offer   the per-turn enforcer ran retrieval (band offer, jev_skip, getaway or intent_skip, with no
+          outage fallback; the turn row alone is written by ledger.py, and an early-exit band never
+          touches the index)
   search  the skill-search MCP tool reached the model and the post-tool hook logged it
 
-A missing CLI is FAIL. ZCode has no command line, so it is UNPROVEN. Exit 1 on any FAIL or UNPROVEN
-harness, unless that harness is advisory: --advisory (default: $SMOKE_ADVISORY), comma-separated. An
-advisory harness still runs and still prints its FAIL or UNPROVEN row; it only stops blocking the run.
+A harness whose CLI is not on PATH is NOT INSTALLED and does not block (--strict makes it block), but
+a run with such a row and no PASS at all still fails, so a bare PATH cannot pass. ZCode has no command
+line, so it is UNPROVEN. Exit 1 on any FAIL or UNPROVEN harness, unless that harness is advisory:
+--advisory (default: $SMOKE_ADVISORY), comma-separated. An advisory harness still runs and still
+prints its FAIL or UNPROVEN row; it only stops blocking the run.
 --accept-unproven is the older name and adds to the same list. Stdlib only. Usage:
 
-  python3 scripts/smoke.py [--advisory codex,dsh,zcode] [harness ...]
+  python3 scripts/smoke.py [--advisory zcode] [harness ...]
 """
 from __future__ import annotations
 
@@ -101,9 +104,10 @@ OPENCODE_PORT = int(os.environ.get("SMOKE_OPENCODE_PORT", "4473"))
 
 
 def verdict(rows: list[dict], cli_found: bool = True) -> tuple[str, str]:
-    """PASS when the run's ledger holds an offer row and a search row; else FAIL naming what is missing."""
+    """PASS when the run's ledger holds an offer row and a search row; else FAIL naming what is missing.
+    A harness with no command line on PATH is NOT INSTALLED."""
     if not cli_found:
-        return "FAIL", "command line not found on PATH"
+        return "NOT INSTALLED", "command line not found on PATH"
     bands = [r.get("band") for r in rows if r.get("ev") == "offer"]
     missing = []
     if not bands:
@@ -376,25 +380,32 @@ def smoke(harness: str) -> tuple[str, str, float, Path | None]:
     return status, detail, time.time() - t0, work
 
 
-def _run_all(harnesses: list[str], advisory: set[str]) -> int:
-    failed, waived = False, []
+def _run_all(harnesses: list[str], advisory: set[str], strict: bool = False) -> int:
+    failed, proven, waived, absent = False, False, [], []
     for h in harnesses:
         try:
             status, detail, secs, work = smoke(h)
         except Exception as e:   # one harness's surprise must not abort the table
             status, detail, secs, work = "FAIL", f"{type(e).__name__}: {e}", 0.0, None
-        if status != "PASS" and h in advisory:
+        proven |= status == "PASS"
+        if status == "NOT INSTALLED" and not strict:
+            absent.append(h)
+        elif status != "PASS" and h in advisory:
             waived.append(h)
             detail += " (advisory: does not block)"
         else:
             failed |= status != "PASS"
-        mark = {"PASS": "✓", "FAIL": "✗", "UNPROVEN": "?"}[status]
-        print(f"  [{mark}] {h:<12} {status:<8} {secs:5.0f} s  {detail}")
+        mark = {"PASS": "✓", "FAIL": "✗", "UNPROVEN": "?", "NOT INSTALLED": "-"}[status]
+        print(f"  [{mark}] {h:<12} {status:<13} {secs:5.0f} s  {detail}")
         if work and status == "PASS":
             shutil.rmtree(work, ignore_errors=True)
         elif work:
             print(f"      evidence kept: {work}")
-    note = f" (advisory, not proven: {', '.join(waived)})" if waived else ""
+    note = f" (not installed: {', '.join(absent)})" if absent else ""
+    note += f" (advisory, not proven: {', '.join(waived)})" if waived else ""
+    if absent and not proven:
+        failed = True
+        note += " (no harness passed, so nothing is proven)"
     print(("smoke: FAIL" if failed else "smoke: OK") + note)
     return 1 if failed else 0
 
@@ -403,7 +414,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("harness", nargs="*", help=f"any of {', '.join(HARNESSES)} (default: all)")
     ap.add_argument("--strict", action="store_true",
-                    help="ignore DEFAULT_ADVISORY and hold every harness to the gate")
+                    help="ignore DEFAULT_ADVISORY and hold every harness to the gate, "
+                         "a not-installed one included")
     ap.add_argument("--advisory", default=os.environ.get("SMOKE_ADVISORY", ""),
                     help="comma-separated harnesses whose FAIL or UNPROVEN does not block "
                          "(default: $SMOKE_ADVISORY, else DEFAULT_ADVISORY)")
@@ -424,7 +436,7 @@ def main(argv=None) -> int:
             if hasattr(signal, name):
                 previous[getattr(signal, name)] = signal.signal(getattr(signal, name), _exit_on_signal)
     try:
-        return _run_all(args.harness or list(HARNESSES), advisory)
+        return _run_all(args.harness or list(HARNESSES), advisory, args.strict)
     finally:
         for sig, old in previous.items():
             signal.signal(sig, old)
