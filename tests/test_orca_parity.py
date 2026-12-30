@@ -162,3 +162,82 @@ def test_audit_orca_fleet_checks_agy_claude_pi_parity(tmp_path):
     rep_bad = orca_bots.audit_orca_fleet(bots_dir=bots_dir, profiles_path=profiles_path)
     assert rep_bad["ok"] is False
     assert any("r-d" in p for p in rep_bad["problems"])
+
+
+PLUGIN = "skill-concierge@skill-concierge"
+
+
+def _claude_home(tmp_path: Path, *, enabled=True, servers=("skill-search",)):
+    """A fake ~/.claude: the plugin switched on in user settings and installed with an .mcp.json."""
+    home = tmp_path / "claude-home"
+    install = home / "plugins" / "cache" / "skill-concierge"
+    install.mkdir(parents=True)
+    (install / ".mcp.json").write_text(json.dumps({"mcpServers": {s: {} for s in servers}}), encoding="utf-8")
+    settings, registry = home / "settings.json", home / "plugins" / "installed_plugins.json"
+    settings.write_text(json.dumps({"enabledPlugins": {PLUGIN: enabled}}), encoding="utf-8")
+    registry.write_text(json.dumps({"plugins": {PLUGIN: [{"scope": "user", "installPath": str(install)}]}}),
+                        encoding="utf-8")
+    return settings, registry
+
+
+def _drop_direct_entries(bots_dir: Path):
+    """What the fleet sync writes for a bot whose plugin already has skill-search: no direct entry."""
+    for bot in ("builder", "butler"):
+        (bots_dir / bot / ".orca" / "bot-tools.json").write_text('{"servers": []}', encoding="utf-8")
+
+
+def _audit(bots_dir, profiles_path, settings, registry):
+    sys.path.insert(0, str(ENGINE))
+    from skill_search import orca_bots
+
+    return orca_bots.audit_orca_fleet(bots_dir=bots_dir, profiles_path=profiles_path,
+                                      user_settings=settings, plugin_registry=registry)
+
+
+def test_audit_counts_the_claude_plugin_for_claude_bots_only(tmp_path):
+    bots_dir, profiles_path = _setup_orca_fixture(tmp_path)
+    _drop_direct_entries(bots_dir)
+    rep = _audit(bots_dir, profiles_path, *_claude_home(tmp_path))
+    assert rep["bots"]["builder"]["ok"] and rep["bots"]["builder"]["skill_search_via_plugin"]
+    assert rep["problems"] == ["butler: .orca/bot-tools.json missing skill-search"]   # pi loads no Claude plugin
+
+
+@pytest.mark.parametrize("case", ["off_for_user", "off_in_bot_project", "off_in_bot_local", "not_installed",
+                                  "no_server_in_plugin", "profile_wants_direct_entry"])
+def test_audit_still_warns_when_the_plugin_does_not_cover_the_claude_bot(tmp_path, case):
+    bots_dir, profiles_path = _setup_orca_fixture(tmp_path)
+    _drop_direct_entries(bots_dir)
+    settings, registry = _claude_home(tmp_path, enabled=case != "off_for_user",
+                                      servers=() if case == "no_server_in_plugin" else ("skill-search",))
+    off = json.dumps({"enabledPlugins": {PLUGIN: False}})
+    if case in ("off_in_bot_project", "off_in_bot_local"):
+        (bots_dir / "builder" / ".claude").mkdir()
+        name = "settings.json" if case == "off_in_bot_project" else "settings.local.json"
+        (bots_dir / "builder" / ".claude" / name).write_text(off, encoding="utf-8")
+    elif case == "not_installed":
+        registry.write_text('{"plugins": {}}', encoding="utf-8")
+    elif case == "profile_wants_direct_entry":
+        cfg = json.loads(profiles_path.read_text(encoding="utf-8"))
+        cfg["bots"]["builder"]["direct_mcps"] = ["skill-search"]
+        profiles_path.write_text(json.dumps(cfg), encoding="utf-8")
+    rep = _audit(bots_dir, profiles_path, settings, registry)
+    assert "builder: .orca/bot-tools.json missing skill-search" in rep["problems"]
+    assert not rep["bots"]["builder"]["skill_search_via_plugin"]
+
+
+def test_doctor_orca_row_reports_plugin_covered_bots_as_aligned(tmp_path, monkeypatch):
+    bots_dir, profiles_path = _setup_orca_fixture(tmp_path)
+    (bots_dir / "builder" / ".orca" / "bot-tools.json").write_text('{"servers": []}', encoding="utf-8")
+    settings, registry = _claude_home(tmp_path)
+    monkeypatch.setenv("SKILL_ORCA_BOTS_DIR", str(bots_dir))
+    monkeypatch.setenv("SKILL_ORCA_BOT_PROFILES", str(profiles_path))
+    spec = importlib.util.spec_from_file_location("doctor_orca_row", ROOT / "scripts" / "doctor.py")
+    doctor = importlib.util.module_from_spec(spec)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    spec.loader.exec_module(doctor)
+    monkeypatch.setattr(doctor, "SETTINGS", settings)
+    monkeypatch.setattr(doctor, "CLAUDE_PLUGINS_FILE", registry)
+    row = doctor.check_orca()
+    assert row["status"] == doctor.OK, row
+    assert row["detail"].startswith("3/3 managed bot(s) aligned")
+    assert "1 get skill-search from the Claude plugin" in row["detail"]

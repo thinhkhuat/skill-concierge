@@ -2597,7 +2597,7 @@ def check_orca():
     except ImportError as exc:
         return {"id": "orca", "label": "Orca fleet", "status": WARN,
                 "detail": f"orca_bots module unavailable: {exc}", "fix": None}
-    rep = orca_bots.audit_orca_fleet()
+    rep = orca_bots.audit_orca_fleet(user_settings=SETTINGS, plugin_registry=CLAUDE_PLUGINS_FILE)
     if not rep.get("installed"):
         return {"id": "orca", "label": "Orca fleet", "status": OK,
                 "detail": "no ~/.orca/bots — optional Orca fleet, no action needed", "fix": None}
@@ -2614,8 +2614,10 @@ def check_orca():
         return {"id": "orca", "label": "Orca fleet", "status": WARN,
                 "detail": f"{len(problems)} parity issue(s) across {len(bots)} bot(s): {shown}{more}",
                 "fix": None}
+    covered = sum(1 for b in bots.values() if b.get("skill_search_via_plugin"))
+    via = f"; {covered} get skill-search from the Claude plugin" if covered else ""
     return {"id": "orca", "label": "Orca fleet", "status": OK,
-            "detail": f"{len(bots)}/{len(bots)} managed bot(s) aligned (agy/claude/pi + {orca_bots.OPTION_B_MODEL})",
+            "detail": f"{len(bots)}/{len(bots)} managed bot(s) aligned (agy/claude/pi + {orca_bots.OPTION_B_MODEL}){via}",
             "fix": None}
 
 
