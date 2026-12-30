@@ -148,11 +148,15 @@ def test_an_uninstalled_harness_does_not_block_a_passing_release(sandbox, monkey
     assert "smoke: OK (not installed: dsh)" in out
 
 
-def test_an_installed_harness_that_breaks_still_fails_beside_an_uninstalled_one(sandbox, monkeypatch, capsys):
-    _claude_and_missing_dsh(sandbox, monkeypatch, "pass\n")
-    assert smoke.main(["claude", "dsh"]) == 1
+def test_an_installed_harness_that_breaks_still_fails_beside_a_passing_and_an_uninstalled_one(
+        sandbox, monkeypatch, capsys):
+    _claude_and_missing_dsh(sandbox, monkeypatch, WRITES_BOTH_ROWS)
+    broken = _script(sandbox / "broken-cli", "pass\n")
+    monkeypatch.setitem(smoke.CLI, "codex", (broken, [broken]))
+    assert smoke.main(["claude", "codex", "dsh"]) == 1
     out = capsys.readouterr().out
-    assert "FAIL" in next(line for line in out.splitlines() if " claude " in line)
+    assert "FAIL" in next(line for line in out.splitlines() if " codex " in line)
+    assert "PASS" in next(line for line in out.splitlines() if " claude " in line)
 
 
 def test_a_run_that_proves_no_harness_fails_when_one_is_not_installed(sandbox, monkeypatch, capsys):
