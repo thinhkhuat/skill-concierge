@@ -1567,7 +1567,7 @@ HARNESS_SKIP_MSG = (
 # scripts/calibrate_jev_gate.py — never on a hand-written tuning set:
 #   - the used skill is in Jev's offer 177/237 (75 %) vs 86/237 (36 %) for the 8-row embedding menu;
 #   - best `fits` < 0.30 (vendor default; the holdout fit picked 0.34): 1/313 false NO, 1/105 on the
-#     Sept holdout, 2 % of traffic skipped;
+#     Sept holdout, 2 % of traffic skipped. Gemini Decision 2 has its own floor, JEV_FITS_FLOOR_BY_MODEL;
 #   - a single confident lead (Choice confidence >= 0.70/0.90/0.95) LOWERED that recall to 62-65 %
 #     (the lead was wrong 29 times in 73), so the offer is never collapsed to one row.
 # English only (owner order 2026-09-26; Jev's primary training language is English): any other
@@ -1630,6 +1630,9 @@ JEV_GW_TIMEOUT_S = float(os.environ.get("ENFORCER_JEV_GATEWAY_TIMEOUT", "2.0"))
 JEV_BUDGET_S = min(float(os.environ.get("ENFORCER_JEV_BUDGET", "7.8")), 7.8)
 JEV_MIN_START_S = 1.0   # minimum remaining budget to start a non-span tier (clamped to remaining)
 JEV_FITS_FLOOR = float(os.environ.get("ENFORCER_JEV_FITS_FLOOR", "0.30"))
+JEV_FITS_FLOOR_SET = "ENFORCER_JEV_FITS_FLOOR" in os.environ   # an explicit setting holds for every model
+# Gemini Decision 2 rates `fits` lower than the models JEV_FITS_FLOOR was set on (card 3058).
+JEV_FITS_FLOOR_BY_MODEL = {"gemini-decision-2": 0.10}
 JEV_MAX_CHARS = 4000
 JEV_CHUNK = 250          # a Choice holds at most 255 options
 JEV_WIDE_DESC = 160      # catalogue descriptions in the wide call (~24k input tokens for ~500 skills)
@@ -2108,14 +2111,21 @@ def _jev_rerank_questions(shortlist: list) -> dict:
     return qs
 
 
-def _jev_decide(answers: dict, shortlist: list):
+def _jev_fits_floor(model: str | None) -> float:
+    """The skip floor for the model that answered the rerank, as its answer names it (never the settings)."""
+    if JEV_FITS_FLOOR_SET or not isinstance(model, str):
+        return JEV_FITS_FLOOR
+    return JEV_FITS_FLOOR_BY_MODEL.get(_jev_model_base(model), JEV_FITS_FLOOR)
+
+
+def _jev_decide(answers: dict, shortlist: list, model: str | None = None):
     """Pure policy over one rerank answer -> (verdict, rows, confidence, best_fit).
-    "skip" when no candidate's `fits` reaches JEV_FITS_FLOOR; otherwise "offer" with the top
+    "skip" when no candidate's `fits` reaches `_jev_fits_floor(model)`; otherwise "offer" with the top
     JEV_OFFER_ROWS rows (name, desc, probability) in Choice order. Raises on a malformed answer."""
     best = max(_prob(answers[f"fits::{i}"]["noul"]) for i in range(len(shortlist)))
     which = answers["which"]
     conf = _prob(which["confidence"])
-    if best < JEV_FITS_FLOOR:
+    if best < _jev_fits_floor(model):
         return "skip", [], conf, best
     desc = dict(shortlist)
     probs = {n: _prob(p) for n, p in which["probabilities"].items() if n in desc}
@@ -2403,7 +2413,7 @@ def _jev_route(prompt: str, transcript_path: str, sink: dict | None = None,
                 raise TimeoutError("tier time spent before the rerank")
             rerank, rvia, ranswered = _jev_call_capped(rstate, questions, tier, key,
                                   max(0.05, min(tier["timeout"], tdl - time.time())))
-            verdict, rows, conf, best = _jev_decide(rerank, shortlist)
+            verdict, rows, conf, best = _jev_decide(rerank, shortlist, ranswered)
             if verdict == "skip" and rstate is not state:
                 # History alone must never cause the authorized skip: a skip needs today's state to agree.
                 hist_ev["reask"] = True
@@ -2416,7 +2426,7 @@ def _jev_route(prompt: str, transcript_path: str, sink: dict | None = None,
                                                       "hist": hist_ev, **src}}
                 rerank, rvia, ranswered = _jev_call_capped(state, questions, tier, key,
                                       max(0.05, min(tier["timeout"], tdl - time.time())))
-                verdict, rows, conf, best = _jev_decide(rerank, shortlist)
+                verdict, rows, conf, best = _jev_decide(rerank, shortlist, ranswered)
         except (OSError, ValueError, KeyError, TypeError, IndexError, UnicodeError,
                 http.client.HTTPException) as e:
             err = type(e).__name__
@@ -2432,7 +2442,7 @@ def _jev_route(prompt: str, transcript_path: str, sink: dict | None = None,
             "ctx": bool(prev), "lead": rows[0][0] if rows else None,
             # which tier answered (`rmodel` = the exact id Jev returned: a new dated snapshot under the same
             # pin shows here), and the env-tunable settings, which leave no commit for the epoch windows to see
-            "model": tier["model"], "rmodel": answered, "tier": i, "floor": JEV_FITS_FLOOR,
+            "model": tier["model"], "rmodel": answered, "tier": i, "floor": _jev_fits_floor(ranswered),
             # `via`/`rmodel` are the wide call's; the rerank that set the verdict reports its own here
             "rerank": {"via": rvia, "model": ranswered}, "to": tier["timeout"], **({"prov": tier["name"]} if "name" in tier else {}), **src,
             **({"fell": fell} if fell else {}), **({"hist": hist_ev} if hist_ev else {}),
@@ -2593,6 +2603,11 @@ def _speculation_report() -> dict:
     return report
 
 
+def _jev_used_floor() -> float:
+    """The floor this turn's Jev verdict was decided with, from its event (a served ticket carries it too)."""
+    return (_JEV_EVENT or {}).get("floor", JEV_FITS_FLOOR)
+
+
 def _jev_serve(sid: str, prompt: str, jev, offered: list, outage: str, **ledger) -> bool:
     """Act on a Jev verdict when no embedding result is available to combine it with (embed or
     Qdrant down). True when it decided the turn. The outage stays visible: the offer row's
@@ -2605,7 +2620,7 @@ def _jev_serve(sid: str, prompt: str, jev, offered: list, outage: str, **ledger)
     pulled = jev[3] if len(jev) > 3 else []
     if verdict == "skip":
         _append_offer(sid, "jev_skip", offered, "jev_no_fit", prompt, **ledger)
-        _authorized_skip_inject("jev", sid, fit=best, floor=JEV_FITS_FLOOR)
+        _authorized_skip_inject("jev", sid, fit=best, floor=_jev_used_floor())
         return True
     _inject(_ranked_mandate(rows, whole_shelf=True, pulled=pulled) + _chain_hint(sid))
     _append_offer(sid, "offer", [[n, round(p, 4)] for (n, _d, p) in rows], outage, prompt,
@@ -3422,7 +3437,7 @@ def main() -> int:
         if _jev is not None and _jev[0] == "skip":
             _append_offer(sid, "jev_skip", offered, "jev_no_fit", prompt, dropped=_dropped or None,
                           embed_ms=embed_ms, qdrant_ms=qdrant_ms)
-            _authorized_skip_inject("jev", sid, fit=_jev[2], floor=JEV_FITS_FLOOR)
+            _authorized_skip_inject("jev", sid, fit=_jev[2], floor=_jev_used_floor())
             return 0
         _jev_rows = _jev[1] if _jev is not None else None
         _jev_pulled = (_jev[3] if _jev is not None and len(_jev) > 3 else []) or []

@@ -66,12 +66,14 @@ def _wide(names):
 
 
 def _run(mod, monkeypatch, prompt=PROMPT, rerank=None, jev_error=None, key="test-key",
-         embed_error=None, transcript=""):
+         embed_error=None, transcript="", answer=None):
     """main() on a fake stdin -> (stdout, jev calls, embed reached, ledger rows)."""
     calls, reached = [], {"embed": False}
 
     def fake_call(state, questions, tier, key, timeout):
         calls.append((state, sorted(questions)))
+        if answer:
+            return answer("wide" if any(q.startswith("wide::") for q in questions) else "rerank", tier)
         if jev_error:
             raise jev_error
         if any(q.startswith("wide::") for q in questions):
@@ -300,3 +302,79 @@ def test_is_english_matches_the_calibration_rule(tmp_path):
     assert mod._is_english("commit now pls, and café is fine")          # one accented letter
     assert not mod._is_english("viết báo cáo")
     assert not mod._is_english("请帮我")
+
+
+# Card 3058: the `fits` floor is 0.10 when Decision 2 answered the rerank, 0.30 for every other model.
+def _fits(best):
+    return _rerank(0.30, [best, 0.04, 0.03, 0.02], {"update-config": 0.4, "ak-git": 0.3,
+                                                   "session-handoff": 0.2, "tk-research": 0.1})
+
+
+def _answers(rerank, model, wide_model=None):
+    def answer(leg, _tier):
+        if leg == "wide":
+            return _wide([n for n, _ in CATALOG]), "relay", wide_model or model
+        return rerank, "relay", model
+    return answer
+
+
+@pytest.mark.parametrize("model", ["gemini-decision-2", "google/gemini-decision-2", "ocg/gemini-decision-2",
+                                   "google/gemini-decision-2-20261201"])
+def test_decision_2_offers_at_a_fit_of_015(tmp_path, monkeypatch, model):
+    mod = _load(tmp_path)
+    out, _, _, rows = _run(mod, monkeypatch, answer=_answers(_fits(0.15), model))
+    assert rows[-1]["band"] == "offer" and rows[-1]["jev"]["floor"] == 0.10
+    assert "Jev needs-a-skill gate" not in out and "update-config" in out
+
+
+@pytest.mark.parametrize("embed_error", [None, TimeoutError("down")])   # the normal path and the outage path
+def test_decision_2_still_skips_under_010(tmp_path, monkeypatch, embed_error):
+    mod = _load(tmp_path)
+    out, _, _, rows = _run(mod, monkeypatch, answer=_answers(_fits(0.05), "gemini-decision-2"),
+                           embed_error=embed_error)
+    assert rows[-1]["band"] == "jev_skip" and rows[-1]["jev"]["floor"] == 0.10
+    assert "0.05 < 0.10" in out
+
+
+@pytest.mark.parametrize("model", ["gemini-decision-1", "ocg/gemini-decision-1", "jev-1.14", "jev-1.16.0",
+                                   "some-new-model", None])
+def test_every_other_model_keeps_the_030_floor(tmp_path, monkeypatch, model):
+    mod = _load(tmp_path)
+    out, _, _, rows = _run(mod, monkeypatch, answer=_answers(_fits(0.15), model))
+    assert rows[-1]["band"] == "jev_skip" and rows[-1]["jev"]["floor"] == 0.30
+    assert "0.15 < 0.30" in out
+
+
+@pytest.mark.parametrize("wide_model,rerank_model,band,floor", [
+    ("gemini-decision-1", "gemini-decision-2", "offer", 0.10),
+    ("gemini-decision-2", "jev-1.14", "jev_skip", 0.30),
+])
+def test_floor_follows_the_rerank_answer_not_the_wide_one(tmp_path, monkeypatch, wide_model, rerank_model,
+                                                          band, floor):
+    mod = _load(tmp_path)
+    _, _, _, rows = _run(mod, monkeypatch, answer=_answers(_fits(0.15), rerank_model, wide_model))
+    assert (rows[-1]["band"], rows[-1]["jev"]["floor"]) == (band, floor)
+
+
+@pytest.mark.parametrize("first,second,band,floor", [
+    ("gemini-decision-1", "gemini-decision-2", "offer", 0.10),
+    ("gemini-decision-2", "jev-1.14", "jev_skip", 0.30),
+])
+def test_floor_follows_the_tier_that_took_over(tmp_path, monkeypatch, first, second, band, floor):
+    mod = _load(tmp_path)
+    monkeypatch.setenv("ENFORCER_JEV_BENCH", f"ts:{first} ts:{second}")
+
+    def answer(leg, tier):
+        if leg == "rerank" and tier["model"] == first:
+            raise TimeoutError("first tier died before its rerank")
+        return (_wide([n for n, _ in CATALOG]) if leg == "wide" else _fits(0.15)), "relay", tier["model"]
+
+    _, _, _, rows = _run(mod, monkeypatch, answer=answer)
+    assert (rows[-1]["band"], rows[-1]["jev"]["floor"], rows[-1]["jev"]["tier"]) == (band, floor, 1)
+
+
+def test_an_explicit_floor_setting_holds_for_decision_2_too(tmp_path, monkeypatch):
+    mod = _load(tmp_path, ENFORCER_JEV_FITS_FLOOR="0.25")
+    out, _, _, rows = _run(mod, monkeypatch, answer=_answers(_fits(0.15), "gemini-decision-2"))
+    assert rows[-1]["band"] == "jev_skip" and rows[-1]["jev"]["floor"] == 0.25
+    assert "0.15 < 0.25" in out
