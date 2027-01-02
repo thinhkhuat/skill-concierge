@@ -351,3 +351,110 @@ def test_an_oversized_request_reports_jevtoolarge(monkeypatch, capsys):
     raw = json.dumps({"task": "t", "sub_goals": ["a"], "candidates": [{"name": "x", "description": "d"}]})
     rc = cf.main([], io.StringIO(raw))
     assert rc == 2 and "JevTooLarge" in capsys.readouterr().out
+
+
+# --- model-aware fits floor (item 3087 / card 3058) ----------------------------------------------
+
+def _fake_with_model(monkeypatch, response_model, fits):
+    enf = cf.jc.load_enforcer()
+
+    def fake_call(state, questions, tier, key, timeout):
+        names = list(state["candidate_skills"])
+        out = {}
+        for k, q in questions.items():
+            if q["type"] == "choice":
+                out[k] = {"type": "choice", "choice": None, "confidence": 0.5,
+                          "probabilities": {n: 1.0 / len(q["criteria"]) for n in q["criteria"]}}
+            else:
+                out[k] = {"type": "noul", "noul": fits[names[int(k.split("::")[1])]]}
+        return out, "jevd", response_model
+
+    monkeypatch.setattr(enf, "_jev_call", fake_call)
+
+
+@pytest.mark.parametrize("model", [
+    "gemini-decision-2",
+    "google/gemini-decision-2",
+    "ocg/gemini-decision-2",
+    "google/gemini-decision-2-20261201",
+])
+def test_decision_2_uses_010_fits_floor(monkeypatch, model):
+    monkeypatch.setenv("ENFORCER_JEV_BENCH", "ts:auto")
+    _fake_with_model(monkeypatch, model, {"mid": 0.15, "low": 0.05})
+    out = cf.fit(cf.load_input(payload([row("mid"), row("low")])))
+    by = {r["name"]: r for r in out["matrix"]}
+    assert by["mid"]["below_floor"] is False
+    assert by["low"]["below_floor"] is True
+
+
+@pytest.mark.parametrize("model", [
+    "gemini-decision-1",
+    "ocg/gemini-decision-1",
+    "jev-1.14",
+    "jev-1.16.0",
+    "some-new-model",
+    None,
+])
+def test_other_models_keep_030_fits_floor(monkeypatch, model):
+    monkeypatch.setenv("ENFORCER_JEV_BENCH", "ts:auto")
+    _fake_with_model(monkeypatch, model, {"mid": 0.15, "hi": 0.30})
+    out = cf.fit(cf.load_input(payload([row("mid"), row("hi")])))
+    by = {r["name"]: r for r in out["matrix"]}
+    assert by["mid"]["below_floor"] is True
+    assert by["hi"]["below_floor"] is False
+
+
+def test_fits_floor_follows_response_model_not_config(monkeypatch):
+    monkeypatch.setenv("ENFORCER_JEV_BENCH", "ts:gemini-decision-2")
+    answers = {
+        "pick::A": {"type": "choice", "probabilities": {"mid": 1.0}},
+        "pick::B": {"type": "choice", "probabilities": {"mid": 1.0}},
+        "fit::0::A": {"type": "noul", "noul": 0.15},
+        "fit::0::B": {"type": "noul", "noul": 0.15},
+    }
+    monkeypatch.setattr(cf.jc, "ask", lambda *a, **k: (
+        answers, {"ms": 1, "requests": 1, "via": ["direct"], "model": ["jev-1.14"],
+                  "per_key_model": {"fit::0::A": "jev-1.14", "fit::0::B": "jev-1.14"}}))
+    out = cf.fit(cf.load_input(payload([row("mid")])))
+    assert out["matrix"][0]["below_floor"] is True
+
+    monkeypatch.setattr(cf.jc, "ask", lambda *a, **k: (
+        answers, {"ms": 1, "requests": 1, "via": ["direct"], "model": ["None"],
+                  "per_key_model": {"fit::0::A": None, "fit::0::B": None}}))
+    out = cf.fit(cf.load_input(payload([row("mid")])))
+    assert out["matrix"][0]["below_floor"] is True
+
+    monkeypatch.setenv("ENFORCER_JEV_BENCH", "ts:gemini-decision-1")
+    monkeypatch.setattr(cf.jc, "ask", lambda *a, **k: (
+        answers, {"ms": 1, "requests": 1, "via": ["direct"],
+                  "model": ["google/gemini-decision-2-20261201"],
+                  "per_key_model": {"fit::0::A": "google/gemini-decision-2-20261201",
+                                    "fit::0::B": "google/gemini-decision-2-20261201"}}))
+    out = cf.fit(cf.load_input(payload([row("mid")])))
+    assert out["matrix"][0]["below_floor"] is False
+
+
+def test_mixed_batch_models_apply_each_fit_keys_answering_model():
+    cands = [row("a"), row("b"), row("c")]
+    answers = {
+        "pick::A": {"type": "choice", "probabilities": {"a": 0.4, "b": 0.3, "c": 0.3}},
+        "pick::B": {"type": "choice", "probabilities": {"a": 0.4, "b": 0.3, "c": 0.3}},
+        "fit::0::A": {"type": "noul", "noul": 0.15},
+        "fit::0::B": {"type": "noul", "noul": 0.05},
+        "fit::1::A": {"type": "noul", "noul": 0.15},
+        "fit::1::B": {"type": "noul", "noul": 0.25},
+        "fit::2::A": {"type": "noul", "noul": 0.05},
+        "fit::2::B": {"type": "noul", "noul": 0.25},
+    }
+    pkm = {
+        "fit::0::A": "gemini-decision-2",
+        "fit::0::B": "jev-1.14",
+        "fit::1::A": None,
+        "fit::1::B": "jev-1.16.0",
+        "fit::2::A": "gemini-decision-2",
+        "fit::2::B": "jev-1.14",
+    }
+    by = {r["name"]: r for r in cf.decide(answers, cands, ["A", "B"], model="gemini-decision-2", per_key_model=pkm)}
+    assert by["a"]["below_floor"] is False
+    assert by["b"]["below_floor"] is True
+    assert by["c"]["below_floor"] is True

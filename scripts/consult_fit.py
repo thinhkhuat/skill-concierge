@@ -31,7 +31,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import jev_client as jc  # noqa: E402
 
-FITS_FLOOR = 0.30            # the router's JEV_FITS_FLOOR
 COVER_AT = 0.5
 TEXT_CAP = 400               # JEV_RERANK_DESC
 TASK_CAP = 4000
@@ -146,7 +145,10 @@ def _sent_text(row: dict) -> str:
                      *_listy(cap.get("capabilities")), *_listy(cap.get("avoid_when"))])
 
 
-def decide(answers: dict, candidates: list, labels: list) -> list:
+def decide(answers: dict, candidates: list, labels: list, model: str = None,
+           per_key_model: dict = None) -> list:
+    enf = jc.load_enforcer()
+    pkm = per_key_model or {}
     rows = []
     for ci, c in enumerate(candidates):
         name = c["name"]
@@ -158,11 +160,15 @@ def decide(answers: dict, candidates: list, labels: list) -> list:
             pick[lab] = _prob(probs.get(name, 0.0))
         fits = {lab: _p(answers, f"fit::{ci}::{lab}", "noul") for lab in labels}
         rank, fit_best = max(pick.values()), max(fits.values())
+        below_floor = not any(
+            fits[lab] >= enf._jev_fits_floor(pkm.get(f"fit::{ci}::{lab}", model))
+            for lab in labels
+        )
         avoid = _p(answers, f"avoid::{ci}", "noul") if f"avoid::{ci}" in answers else None
         ext = c.get("external")
         rows.append({
             "name": name, "pick": pick, "rank": rank, "fits": fits, "fit_best": fit_best,
-            "below_floor": fit_best < FITS_FLOOR,
+            "below_floor": below_floor,
             "coverage": sum(1 for v in fits.values() if v >= COVER_AT),
             "avoid": avoid, "score": rank * (1 - avoid) if avoid is not None else rank,
             "installed": bool(c.get("path")) and not ext, "external": ext or None,
@@ -175,7 +181,11 @@ def fit(inp: dict) -> dict:
     """The success output for a validated input; raises jev_client.JevError / JevTooLarge."""
     state, qs, labels = build_questions(inp["task"], inp["sub_goals"], inp["candidates"])
     answers, meta = jc.ask(state, qs, timeout=TIMEOUT, deadline=time.time() + BUDGET)
-    return {"ok": True, "depth": "fast (jev)", "matrix": decide(answers, inp["candidates"], labels),
+    models = meta.get("model") or []
+    single_model = models[0] if len(models) == 1 and models[0] != "None" else None
+    matrix = decide(answers, inp["candidates"], labels, model=single_model,
+                    per_key_model=meta.get("per_key_model"))
+    return {"ok": True, "depth": "fast (jev)", "matrix": matrix,
             "ms": meta["ms"], "requests": meta["requests"], "questions": len(qs),
             "via": meta["via"], "model": meta["model"]}
 
