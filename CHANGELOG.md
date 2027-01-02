@@ -5,8 +5,22 @@ All notable changes to **skill-concierge**. Format loosely follows
 
 ## [Unreleased]
 
+## [0.79.1] - 2027-01-02
+
 ### Fixed
 
+- **Model-aware `0.10` fits floor for Gemini Decision 2 (`9e4e919`, item 3087).** Gemini Decision 2
+  rates `fits` lower than the models the `0.30` floor was calibrated on. The enforcer (`9e4e919`),
+  `scripts/consult_fit.py`, and `scripts/calibrate_jev_gate.py` now reuse
+  `enforcer._jev_fits_floor(model)` on the answering model reported in the response (not config):
+  `0.10` for `gemini-decision-2` (including provider-prefixed and dated snapshot ids) and `0.30`
+  for every other model or none. An explicit `ENFORCER_JEV_FITS_FLOOR` still applies to all models.
+  `scripts/consult_fit.py` checks each `fit::` key's answering model across batches;
+  `scripts/calibrate_jev_gate.py` records `rmodel` on replay/gate calls (without changing `call()`'s
+  4-tuple contract), uses `rmodel` in `decide_rec` and `policy`, and prints the actual floor(s)
+  applied.
+- **`scripts/calibrate_jev_gate.py` now finds `jev_client` when loaded standalone.** Added its
+  own `scripts/` directory to `sys.path` before importing `jev_client`, matching `consult_fit.py`.
 - **The release smoke no longer fails Cline as "not a trusted folder".** `scripts/smoke.py` now puts
   Cline's throwaway folder under Cline's own home (`CLINE_DIR`, else `~/.cline`), which Cline trusts
   by itself. The smoke adds no trust entry and does not set `CLINE_TRUST_WORKSPACE`.
