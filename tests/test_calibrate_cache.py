@@ -114,3 +114,141 @@ def test_answers_are_reused_only_for_the_same_question_shape(cal, monkeypatch):
     C.CACHE.write_text(json.dumps(_rerank_record(C.catalog_hash(CATALOG), qs="stale-shape")) + "\n")
     with pytest.raises(SystemExit):                           # stale answers are never scored
         C.scored(cal, _args())
+
+
+# --- model-aware fits floor (item 3087 / card 3058) ----------------------------------------------
+
+def _policy_rec(uid, best_fit, rmodel, model="gemini-decision-2", include_rmodel=True, shape=None):
+    rec = {
+        "k": f"k-{uid}",
+        "variant": "ctx",
+        "model": model,
+        "uuid": uid,
+        "src": "wide",
+        "cat": C.catalog_hash(CATALOG),
+        "shelf": ["a", "b"],
+        "ans": {
+            "which": {"type": "choice", "confidence": 0.9, "probabilities": {"a": 0.8, "b": 0.2}},
+            "fits::0": {"type": "noul", "noul": best_fit},
+            "fits::1": {"type": "noul", "noul": 0.01},
+        },
+    }
+    if shape is not None:
+        rec["qs"] = shape
+    if include_rmodel:
+        rec["rmodel"] = rmodel
+    return rec
+
+
+@pytest.mark.parametrize("rmodel", [
+    "gemini-decision-2",
+    "google/gemini-decision-2",
+    "ocg/gemini-decision-2",
+    "google/gemini-decision-2-20261201",
+])
+def test_policy_uses_010_floor_for_decision_2(cal, capsys, rmodel):
+    shape = C.question_shape(cal)
+    C.CACHE.write_text(json.dumps(_policy_rec("u1", 0.15, rmodel, shape=shape)) + "\n")
+    assert C.cmd_policy(_args(model="gemini-decision-2")) == 0
+    out = capsys.readouterr().out
+    assert "fits floor 0.10" in out and "false NO 0/1" in out
+
+    C.CACHE.write_text(json.dumps(_policy_rec("u1", 0.05, rmodel, shape=shape)) + "\n")
+    assert C.cmd_policy(_args(model="gemini-decision-2")) == 0
+    out = capsys.readouterr().out
+    assert "fits floor 0.10" in out and "false NO 1/1" in out
+
+
+@pytest.mark.parametrize("rmodel", [
+    "gemini-decision-1",
+    "ocg/gemini-decision-1",
+    "jev-1.14",
+    "jev-1.16.0",
+    "some-new-model",
+    None,
+])
+def test_policy_uses_030_floor_for_other_models(cal, capsys, rmodel):
+    shape = C.question_shape(cal)
+    C.CACHE.write_text(json.dumps(_policy_rec("u1", 0.15, rmodel, model="gemini-decision-2", shape=shape)) + "\n")
+    assert C.cmd_policy(_args(model="gemini-decision-2")) == 0
+    out = capsys.readouterr().out
+    assert "fits floor 0.30" in out and "false NO 1/1" in out
+
+
+def test_policy_reports_mixed_floors_and_missing_rmodel(cal, monkeypatch, capsys):
+    row2 = {**ROW, "uuid": "u2"}
+    monkeypatch.setattr(C, "pick", lambda enf, corpus, n, seed: ([ROW, row2], []))
+    shape = C.question_shape(cal)
+    r1 = _policy_rec("u1", 0.15, "gemini-decision-2", shape=shape)
+    r2 = _policy_rec("u2", 0.15, None, include_rmodel=False, shape=shape)
+    C.CACHE.write_text(json.dumps(r1) + "\n" + json.dumps(r2) + "\n")
+    assert C.cmd_policy(_args(model="gemini-decision-2")) == 0
+    out = capsys.readouterr().out
+    assert "fits floor 0.10, 0.30" in out and "false NO 1/2" in out
+
+
+@pytest.mark.parametrize("rmodel,best_fit,expected", [
+    ("gemini-decision-2", 0.15, "offer"),
+    ("google/gemini-decision-2-20261201", 0.15, "offer"),
+    ("gemini-decision-2", 0.05, "skip"),
+    ("gemini-decision-1", 0.15, "skip"),
+    ("jev-1.14", 0.15, "skip"),
+    ("jev-1.16.0", 0.15, "skip"),
+    ("some-new-model", 0.15, "skip"),
+    (None, 0.15, "skip"),
+])
+def test_decide_rec_follows_response_rmodel(cal, rmodel, best_fit, expected):
+    rec = _policy_rec("u1", best_fit, rmodel, model="gemini-decision-2")
+    verdict, _names = C.decide_rec(cal, rec, dict(CATALOG))
+    assert verdict == expected
+
+
+def test_decide_rec_ignores_config_model_when_rmodel_missing(cal):
+    rec = _policy_rec("u1", 0.15, None, model="gemini-decision-2", include_rmodel=False)
+    verdict, _names = C.decide_rec(cal, rec, dict(CATALOG))
+    assert verdict == "skip"
+
+
+def test_gate_call_and_call_preserve_contract_and_return_rmodel(cal, monkeypatch):
+    monkeypatch.setattr(C.jev_client, "ask", lambda *a, **k: (
+        {"which": {}}, {"ms": 12, "model": ["google/gemini-decision-2-20261201"],
+                        "per_key_model": {"which": "google/gemini-decision-2-20261201",
+                                          "fits::0": "google/gemini-decision-2-20261201"}}))
+    ans, ms, err, rmodel = C.gate_call({"timeout": 1.0}, {}, {})
+    assert (ans, ms, err, rmodel) == ({"which": {}}, 12, None, "google/gemini-decision-2-20261201")
+
+    monkeypatch.setattr(C.jev_client, "ask", lambda *a, **k: (
+        {"which": {}}, {"ms": 12, "model": ["gemini-decision-2", "jev-1.14"],
+                        "per_key_model": {"which": "gemini-decision-2", "fits::0": "jev-1.14"}}))
+    assert C.gate_call({"timeout": 1.0}, {}, {})[3] is None
+
+    monkeypatch.setattr(cal, "_post_json", lambda *a, **k: {"answers": {"ok": 1}, "model": "google/gemini-decision-2-20261201"})
+    monkeypatch.setenv("TYPESAFE_API_KEY", "dummy")
+    tier = {"ep": "ts", "model": "gemini-decision-2", "url": cal.JEV_URL, "timeout": 1.0}
+    res4 = C.call(cal, tier, {}, {}, 1.0)
+    assert len(res4) == 4 and res4[0] == {"ok": 1} and res4[3] is None
+
+
+def test_cmd_replay_records_response_rmodel(cal, monkeypatch):
+    monkeypatch.setenv("TYPESAFE_API_KEY", "dummy")
+    monkeypatch.setattr(cal, "_post_json", lambda *a, **k: {
+        "answers": {"which": {"probabilities": {"a": 1.0}}, "fits::0": {"noul": 0.15}},
+        "model": "google/gemini-decision-2-20261201",
+    })
+    monkeypatch.setattr(C, "shelf", lambda enf, prompt: [("a", "first skill")])
+    args = _args(model="gemini-decision-2", shelf="mpnet", variants=["ctx"])
+    assert C.cmd_replay(args) == 0
+    rec = json.loads(C.CACHE.read_text().splitlines()[0])
+    assert rec["rmodel"] == "google/gemini-decision-2-20261201"
+
+    # jevd path records the answering model returned by _jev_call
+    monkeypatch.setattr(C, "tier_for", lambda enf, a: {"ep": "jevd", "name": "gemini-decision",
+                                                        "model": "gemini-decision-2", "timeout": 1.0})
+    monkeypatch.setattr(cal, "_jev_key", lambda tier: True)
+    monkeypatch.setattr(cal, "_jev_call", lambda *a, **k: (
+        {"which": {"probabilities": {"a": 1.0}}, "fits::0": {"noul": 0.15}},
+        "jevd", "ocg/gemini-decision-2-20261215"))
+    C.CACHE.write_text("")
+    assert C.cmd_replay(args) == 0
+    rec = json.loads(C.CACHE.read_text().splitlines()[0])
+    assert rec["rmodel"] == "ocg/gemini-decision-2-20261215"

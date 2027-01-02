@@ -50,7 +50,10 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
-import jev_client
+_SCRIPTS = str(Path(__file__).resolve().parent)
+if _SCRIPTS not in sys.path:
+    sys.path.insert(0, _SCRIPTS)
+import jev_client  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 ENFORCER = ROOT / "hooks" / "scripts" / "enforcer.py"
@@ -170,11 +173,8 @@ def resolved_model(enf, a):
     return tier_for(enf, SimpleNamespace(model="auto", endpoint=getattr(a, "endpoint", "ts")))["model"]
 
 
-def call(enf, tier, state, qs, timeout):
-    """(answers, ms, usage, error). A jevd tier goes through the hook's own `_jev_call` (pinned to its
-    provider, the call's limit as X-Jevd-Budget, no key); others go direct to their own host. Other errors
-    are retried; a timeout never is: the request may already be billed (a timed-out call re-sent four
-    times bills four times)."""
+def _call_with_model(enf, tier, state, qs, timeout):
+    """(answers, ms, usage, error, rmodel). Same retry and no-timeout-retry rules as `call`."""
     body = {"model": tier["model"], "state": state, "questions": qs}
     key = enf._jev_key(tier)
     err = None
@@ -182,20 +182,29 @@ def call(enf, tier, state, qs, timeout):
         t0 = time.time()
         try:
             if tier["ep"] == "jevd":
-                answers, _via, _model = enf._jev_call(state, qs, tier, key, timeout)
-                return answers, int((time.time() - t0) * 1000), None, None
+                answers, _via, rmodel = enf._jev_call(state, qs, tier, key, timeout)
+                return answers, int((time.time() - t0) * 1000), None, None, rmodel
             url = enf._jev_direct_url(tier["url"], tier["ep"])   # the hook's host pin: each key to its own host
             ans = enf._post_json(url, body, timeout, {"Authorization": "Bearer " + key,
                                                       "User-Agent": enf.JEV_USER_AGENT})
-            if ans.get("model") is not None and enf._jev_model_base(ans["model"]) != enf._jev_model_base(tier["model"]):
-                return None, None, None, "JevModelMismatch"   # never cache another model's answers
-            return ans["answers"], int((time.time() - t0) * 1000), ans.get("usage"), None
+            rmodel = ans.get("model")
+            if rmodel is not None and enf._jev_model_base(rmodel) != enf._jev_model_base(tier["model"]):
+                return None, None, None, "JevModelMismatch", None   # never cache another model's answers
+            return ans["answers"], int((time.time() - t0) * 1000), ans.get("usage"), None, rmodel
         except Exception as e:  # noqa: BLE001 — retried, then reported (never cached)
             err = type(e).__name__
             if isinstance(e, TimeoutError) or "timed out" in str(e) or err == "JevModelMismatch":
                 break
             time.sleep(1.5 * (attempt + 1))
-    return None, None, None, err
+    return None, None, None, err, None
+
+
+def call(enf, tier, state, qs, timeout):
+    """(answers, ms, usage, error). A jevd tier goes through the hook's own `_jev_call` (pinned to its
+    provider, the call's limit as X-Jevd-Budget, no key); others go direct to their own host. Other errors
+    are retried; a timeout never is: the request may already be billed (a timed-out call re-sent four
+    times bills four times)."""
+    return _call_with_model(enf, tier, state, qs, timeout)[:4]
 
 
 # ── corpus ───────────────────────────────────────────────────────────────────
@@ -276,16 +285,17 @@ def cmd_replay(a):
         print(f"{variant}: {len(rows) - len(todo)} cached/empty-shelf, {len(todo)} to score", flush=True)
 
         def one(t):
-            return t, call(enf, tier, t[2], enf._jev_rerank_questions(t[3]), a.timeout)
+            return t, _call_with_model(enf, tier, t[2], enf._jev_rerank_questions(t[3]), a.timeout)
 
         done = fails = 0
         with ThreadPoolExecutor(a.jobs) as ex, open(CACHE, "a", encoding="utf-8") as fh:
-            for (u, k, st, cands), (ans, ms, usage, err) in ex.map(one, todo):
+            for (u, k, st, cands), (ans, ms, usage, err, rmodel) in ex.map(one, todo):
                 done += 1
                 if ans is None:
                     fails += 1
                     continue
-                fh.write(json.dumps({"k": k, "variant": variant, "model": model, "uuid": u, "src": a.shelf, "cat": cat_h, "qs": shape,
+                fh.write(json.dumps({"k": k, "variant": variant, "model": model, "rmodel": rmodel, "uuid": u,
+                                     "src": a.shelf, "cat": cat_h, "qs": shape,
                                      "shelf": [n for n, _ in cands], "ans": ans, "ms": ms,
                                      "usage": usage}) + "\n")
                 fh.flush()
@@ -590,7 +600,7 @@ def cmd_policy(a):
 
     def decide(rec):
         sl = [(n, (catalog.get(n) or n)[:DESC_CHARS]) for n in rec["shelf"]]
-        return enf._jev_decide(rec["ans"], sl)
+        return enf._jev_decide(rec["ans"], sl, rec.get("rmodel"))
     fn = sum(decide(x)[0] == "skip" for _, x in P)
     held = [x for r, x in P if (r["ts_local"] or "") >= a.holdout_from]
     fn_h = sum(decide(x)[0] == "skip" for x in held)
@@ -610,7 +620,9 @@ def cmd_policy(a):
     for _, x in U:
         verdict, rows, _conf, _ = decide(x)
         traffic_tail += [p for _, _, p in rows[1:]] if verdict == "offer" else []
-    print(f"live policy (fits floor {enf.JEV_FITS_FLOOR}, top {enf.JEV_OFFER_ROWS}) on {len(P)} positives, {len(U)} traffic:")
+    floors = sorted({enf._jev_fits_floor(x.get("rmodel")) for _, x in P + U})
+    floor_label = ", ".join(f"{f:.2f}" for f in floors)
+    print(f"live policy (fits floor {floor_label}, top {enf.JEV_OFFER_ROWS}) on {len(P)} positives, {len(U)} traffic:")
     print(f"  false NO {fn}/{len(P)} ({100 * fn / max(len(P), 1):.1f}%, UCB {100 * wilson_upper(fn, len(P)):.1f}%);"
           f" holdout from {a.holdout_from}: {fn_h}/{len(held)}")
     print(f"  traffic skipped {sk}/{len(U)} ({100 * sk / max(len(U), 1):.1f}%)")
@@ -869,13 +881,20 @@ def read_gate_cache(path=None):
 
 def gate_call(tier, state, qs):
     """One attempt at the tier's live timeout through the shared client (its rate cap applies). A failure
-    is a miss at the timeout. -> (answers | None, ms, err | None)"""
+    is a miss at the timeout. -> (answers | None, ms, err | None, rmodel | None)"""
     timeout = tier["timeout"]
     try:
         ans, meta = jev_client.ask(state, qs, timeout, tiers=[tier], retries=0, workers=1)
-        return ans, meta["ms"], None
+        models = list((meta.get("per_key_model") or {}).values())
+        if models and len(set(models)) == 1:
+            rmodel = models[0]
+        elif len(meta.get("model") or []) == 1 and meta["model"][0] != "None":
+            rmodel = meta["model"][0]
+        else:
+            rmodel = None
+        return ans, meta["ms"], None, rmodel
     except (jev_client.JevError, jev_client.JevTooLarge) as e:
-        return None, int(timeout * 1000), str(e) or type(e).__name__
+        return None, int(timeout * 1000), str(e) or type(e).__name__, None
 
 
 def gate_fetch(g, kind, row, state, qs, names, extra=None):
@@ -888,8 +907,8 @@ def gate_fetch(g, kind, row, state, qs, names, extra=None):
     if g.dry:
         g.pending[kind] = g.pending.get(kind, 0) + 1
         return None
-    ans, ms, err = gate_call(g.tier, state, qs)
-    rec = {"k": k, "uuid": row["uuid"], "kind": kind, "model": g.model, "cat": g.cat, "qs": g.shape,
+    ans, ms, err, rmodel = gate_call(g.tier, state, qs)
+    rec = {"k": k, "uuid": row["uuid"], "kind": kind, "model": g.model, "rmodel": rmodel, "cat": g.cat, "qs": g.shape,
            "shelf": names, "ans": ans, "ms": ms, "err": err, **(extra or {})}
     g.fh.write(json.dumps(rec) + "\n")
     g.fh.flush()
@@ -1003,7 +1022,7 @@ def decide_rec(enf, rec, desc):
         return "none", []
     try:
         sl = [(n, (desc.get(n) or n)[:DESC_CHARS]) for n in rec["shelf"]]
-        verdict, rows, _c, _b = enf._jev_decide(rec["ans"], sl)
+        verdict, rows, _c, _b = enf._jev_decide(rec["ans"], sl, rec.get("rmodel"))
     except (KeyError, ValueError, TypeError):
         return "none", []
     return verdict, [n.split(":")[-1] for n, _, _ in rows]
