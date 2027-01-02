@@ -115,7 +115,8 @@ future maintainer (or agent) does not have to reverse-engineer intent from code 
 ## Superseding notes
 
 - **2026-12-19, ADR-0090 §3:** the 2026-10-10 `SMOKE_ADVISORY=codex,dsh,zcode` list is superseded by
-  `SMOKE_ADVISORY=zcode` (`dsh` uninstalled; `codex` tracked on Builder item `2399`).
+  `SMOKE_ADVISORY=zcode` (`dsh` uninstalled; Codex put aside by Thinh (2027-01-02 ~13:40), previously
+  tracked on Builder item `2399`).
 - **2026-12-30, ADR-0090 §3 and *Consequences*:** "a missing command line is FAIL" is superseded. A harness whose CLI
   is not on PATH reports NOT INSTALLED and does not block unless `--strict`; a run with such a row and no PASS fails.
 
